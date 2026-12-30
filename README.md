@@ -45,7 +45,7 @@ Developed against iRedMail 1.8.11 (iRedAPD 6.4, iRedAdmin 2.8.1, MariaDB 10.5, P
 Download the package from [`release/`](release/) on the mail server and run the installer as root:
 
 ```bash
-VERSION=1.1.1
+VERSION=1.1.2
 curl -fLO https://raw.githubusercontent.com/falco81/iRedMailu-greylist-ui/main/release/iRedMailu-greylist-ui-$VERSION.tar.gz
 tar xzf iRedMailu-greylist-ui-$VERSION.tar.gz
 cd iRedMailu-greylist-ui-$VERSION

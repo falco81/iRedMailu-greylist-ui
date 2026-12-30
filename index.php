@@ -7,7 +7,7 @@
 declare(strict_types=1);
 
 // Read by install.sh, greylist-ui-update and tools/build-release.sh; keep it on one line.
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.1.2';
 
 // Show times in the server's own time zone (php.ini often says UTC).
 if (true) {
@@ -1678,7 +1678,7 @@ $cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['d
     drawer.addEventListener('click', function (e) { if (e.target === drawer) drawer.close(); });
   }
   document.addEventListener('click', function (e) {
-    var a = e.target.closest('a[data-drawer], .drawer a[href]');
+    var a = e.target.closest('a[data-drawer], .drawer a[href]:not([data-close])');
     if (a && !e.ctrlKey && !e.metaKey) document.body.classList.add('loading');
     var tr = e.target.closest('tr[data-href]');
     if (tr && !e.target.closest('a,button,form,input')) { document.body.classList.add('loading'); location.href = tr.dataset.href; }

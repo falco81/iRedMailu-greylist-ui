@@ -2,6 +2,10 @@
 
 Every change of the application gets a new version. The notes below are shown in the web interface when an update is offered.
 
+## 1.1.2 - 2026-12-30
+
+- Fixed: the loading bar at the top stayed visible after closing a detail panel with the close button.
+
 ## 1.1.1 - 2026-12-30
 
 - The settings page shows the project name with a link to GitHub.
