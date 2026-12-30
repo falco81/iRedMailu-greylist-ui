@@ -2,6 +2,15 @@
 
 Every change of the application gets a new version. The notes below are shown in the web interface when an update is offered.
 
+## 1.2.0 - 2026-12-30
+
+- New: Mail log. Every received, sent and refused message with a chart, filters, search, live updates and its complete path through the server.
+- New: spam and virus diagnostics of every message: the score, every matching SpamAssassin rule with its points and description, and the result of the virus check.
+- New: Queue. Send, hold, release, requeue or delete one message, selected messages, or send or delete all.
+- New: Server log with search and live updates.
+- The new service greylist-ui-maillog imports the existing logs and keeps the history for 1 year. The time can be changed in the settings.
+- The Mail log is now the first page.
+
 ## 1.1.2 - 2026-12-30
 
 - Fixed: the loading bar at the top stayed visible after closing a detail panel with the close button.

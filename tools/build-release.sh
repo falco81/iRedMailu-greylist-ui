@@ -11,7 +11,7 @@ umask 022
 export LC_ALL=C
 NAME=iRedMailu-greylist-ui
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-FILES="index.php greylist.tmpl install.sh uninstall.sh greylist-ui-update release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service README.md CHANGELOG.md LICENSE.md"
+FILES="index.php mail.php greylist.tmpl install.sh uninstall.sh greylist-ui-update greylist-ui-maillog release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service systemd/greylist-ui-maillog.service README.md CHANGELOG.md LICENSE.md"
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 case "${1:-}" in -h|--help|"") sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 0 ;; esac
@@ -28,7 +28,8 @@ PKG="$NAME-$V.tar.gz"
 grep -q "^VERSION=$V\$" README.md || die "README.md does not mention VERSION=$V"
 DATE=$(sed -n "s/^## $V - \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)\$/\1/p" CHANGELOG.md)
 [ -n "$DATE" ] || die "CHANGELOG.md has no heading \"## $V - YYYY-MM-DD\""
-php -l index.php >/dev/null || die "index.php has a syntax error"
+for f in index.php mail.php; do php -l "$f" >/dev/null || die "$f has a syntax error"; done
+python3 -c 'import ast, sys; ast.parse(open("greylist-ui-maillog").read())' || die "greylist-ui-maillog has a syntax error"
 for f in install.sh uninstall.sh greylist-ui-update; do bash -n "$f"; done
 
 WORK=$(mktemp -d)
@@ -37,7 +38,7 @@ sign() { openssl dgst -sha256 -sign "$KEY" -out "$1.sig" "$1" && openssl dgst -s
 
 D="$WORK/$NAME-$V"
 for f in $FILES; do
-    case "$f" in *.sh|greylist-ui-update) m=0755 ;; *) m=0644 ;; esac
+    case "$f" in *.sh|greylist-ui-update|greylist-ui-maillog) m=0755 ;; *) m=0644 ;; esac
     install -D -m $m "$f" "$D/$f"
 done
 # shellcheck disable=SC2086

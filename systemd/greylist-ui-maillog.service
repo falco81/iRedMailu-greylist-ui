@@ -1,0 +1,24 @@
+[Unit]
+Description=Mail log indexer and queue helper for iRedMailu-greylist-ui
+After=mariadb.service mysqld.service postfix.service rsyslog.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/greylist-ui-maillog
+Restart=always
+RestartSec=5
+Nice=10
+# Root is needed to read the logs and to run postsuper; everything else is closed.
+ProtectSystem=strict
+ReadWritePaths=/var/spool/postfix /var/lib/postfix
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_FOWNER CAP_CHOWN CAP_KILL
+
+[Install]
+WantedBy=multi-user.target

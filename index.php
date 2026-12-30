@@ -7,7 +7,7 @@
 declare(strict_types=1);
 
 // Read by install.sh, greylist-ui-update and tools/build-release.sh; keep it on one line.
-const APP_VERSION = '1.1.2';
+const APP_VERSION = '1.2.0';
 
 // Show times in the server's own time zone (php.ini often says UTC).
 if (true) {
@@ -269,7 +269,7 @@ if (isset($_GET['lang']) && in_array($_GET['lang'], ['en', 'cs'], true)) {
     header('Location: ' . BASE . ($q ? '?' . http_build_query($q) : ''), true, 303);
     exit;
 }
-function t(string $k, ...$a): string { global $lang; $s = L[$lang][$k] ?? L['en'][$k] ?? $k; return $a ? sprintf($s, ...$a) : $s; }
+function t(string $k, ...$a): string { global $lang; $s = L[$lang][$k] ?? LM[$lang][$k] ?? L['en'][$k] ?? LM['en'][$k] ?? $k; return $a ? sprintf($s, ...$a) : $s; }
 function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 
 /* ================= flash messages ================= */
@@ -432,7 +432,9 @@ function addr_type(string $a): ?string {
 }
 const PRIO = ['email' => 100, 'ip' => 80, 'wildcard_ip' => 70, 'cidr' => 70, 'domain' => 60, 'subdomain' => 50, 'catchall' => 0];
 const RCPT_TYPES = ['catchall', 'domain', 'subdomain', 'email'];
-const TABS = ['rules', 'wl', 'domains', 'rdns', 'pending', 'settings'];
+const NAV = ['nav.mail' => ['mail', 'queue', 'log'], 'nav.grey' => ['rules', 'wl', 'domains', 'rdns', 'pending'], 'nav.sys' => ['settings']];
+const TABS = ['mail', 'queue', 'log', 'rules', 'wl', 'domains', 'rdns', 'pending', 'settings'];
+const MAIL_TABS = ['mail', 'queue', 'log'];
 const ICON = [
     'shield' => '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.6-3.4 8.4-8 9-4.6-.6-8-4.4-8-9V6l8-3z"/></svg>',
     'rules'  => '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="12" r="2"/><circle cx="14" cy="18" r="2"/></svg>',
@@ -455,6 +457,7 @@ const ICON = [
     'send'   => '<svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-6-8-2z"/></svg>',
     'chev'   => '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',
 ];
+require __DIR__ . '/mail.php';
 function norm(string $s): string { return strtolower(trim($s)); }
 function describe(string $a): string {
     $tp = addr_type($a);
@@ -696,8 +699,8 @@ if ($user === '') {
 }
 
 
-$tab = $_GET['tab'] ?? 'rules';
-if (!in_array($tab, TABS, true)) $tab = 'rules';
+$tab = $_GET['tab'] ?? 'mail';
+if (!in_array($tab, TABS, true)) $tab = 'mail';
 
 function fail(string $tab, string $msg): never { flash($msg, false); redirect('tab=' . rawurlencode($tab)); }
 
@@ -709,6 +712,8 @@ if ($tab === 'settings' && isset($_GET['status'])) {
     echo json_encode(['busy' => $s['busy'], 'text' => $s['busy'] ? t('u.s.' . $s['state']) : '']);
     exit;
 }
+
+if (in_array($tab, MAIL_TABS, true) && isset($_GET['part']) && $_SERVER['REQUEST_METHOD'] === 'GET') mail_part($tab, (string)$_GET['part']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $back = (string)($_POST['tab'] ?? 'rules');
@@ -824,7 +829,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash(t($reset ? 'm.url.default' : 'm.url.saved'));
             break;
         default:
-            fail($back, t('err.action'));
+            if (!mail_action($act, $back)) fail($back, t('err.action'));
         }
         error_log("greylist-ui: user=$user action=$act");
     } catch (PDOException $e) {
@@ -1388,6 +1393,7 @@ body.loading .loadbar{animation:lb 2.5s cubic-bezier(.1,.7,.2,1) forwards}
 @keyframes lb{to{width:85%}}
 /* ---- settings ---- */
 @media (max-width:640px){.card-h{flex-wrap:wrap}}
+<?= MAIL_CSS ?>
 .set{padding:20px}.set .facts{margin:0 0 14px}.set .st{margin-bottom:14px}
 .set h4{margin:22px 0 10px;font-size:11.5px;text-transform:uppercase;letter-spacing:.7px;color:var(--mute)}
 .btn[disabled],.ghost[disabled]{opacity:.4;pointer-events:none}
@@ -1435,15 +1441,16 @@ function render_login(array $flashes): void {
 <?php }
 
 page_head(t('tab.' . $tab));
-$cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['domains'], 'rdns' => $stats['rdns'], 'pending' => $stats['pending'], 'settings' => count(update_newer())];
+$cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['domains'], 'rdns' => $stats['rdns'], 'pending' => $stats['pending'], 'settings' => count(update_newer()), 'mail' => 0, 'log' => 0, 'queue' => mail_ready() ? (int)$db->query('SELECT COUNT(*) FROM greylistui.queue')->fetchColumn() : 0];
 ?>
 <div class="app">
 <aside>
   <div class="brand"><div class="logo"><?= ICON['shield'] ?></div><div><b><?= h(t('app')) ?></b><small><?= h((string)gethostname()) ?></small></div></div>
   <nav>
-  <?php foreach (TABS as $k): ?>
-    <a href="<?= BASE ?>?tab=<?= h($k) ?>" class="<?= $k === $tab ? 'on' : '' ?>"><?= ICON[$k] ?><?= h(t('tab.' . $k)) ?><?php if ($k !== 'settings' || $cnt[$k]): ?><span class="count<?= in_array($k, ['pending', 'settings'], true) && $cnt[$k] > 0 ? ' hot' : '' ?>"><?= (int)$cnt[$k] ?></span><?php endif; ?></a>
-  <?php endforeach; ?>
+  <?php foreach (NAV as $group => $tabs): ?><div class="ng"><?= h(t($group)) ?></div>
+  <?php foreach ($tabs as $k): ?>
+    <a href="<?= BASE ?>?tab=<?= h($k) ?>" class="<?= $k === $tab ? 'on' : '' ?>"><?= mic($k) ?><?= h(t('tab.' . $k)) ?><?php if (!in_array($k, ['settings', 'mail', 'log', 'queue'], true) || $cnt[$k]): ?><span class="count<?= in_array($k, ['pending', 'settings', 'queue'], true) && $cnt[$k] > 0 ? ' hot' : '' ?>"><?= (int)$cnt[$k] ?></span><?php endif; ?></a>
+  <?php endforeach; endforeach; ?>
   </nav>
   <div class="side-foot">
     <div class="side-row"><a class="appver" href="<?= BASE ?>?tab=settings" title="iRedMailu-greylist-ui">v<?= h(APP_VERSION) ?></a><?= lang_switch('tab=' . $tab) ?></div>
@@ -1451,11 +1458,11 @@ $cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['d
       <?= form_open($tab, 'logout') ?><button class="icon-btn" title="<?= h(t('b.signout')) ?>" aria-label="<?= h(t('b.signout')) ?>"><?= ICON['out'] ?></button></form></div>
   </div>
 </aside>
-<main>
+<main<?= in_array($tab, MAIL_TABS, true) ? ' class="wide"' : '' ?>>
 <div class="top"><div><h1><?= h(t('tab.' . $tab)) ?></h1><p><?= t('intro.' . $tab) ?></p></div></div>
 <?php toasts($flashes); ?>
 
-<?php if ($tab === 'settings'): echo render_settings(); else: ?>
+<?php if ($tab === 'settings'): echo render_settings() . mail_settings(); elseif (in_array($tab, MAIL_TABS, true)): echo mail_view($tab); else: ?>
 <div class="hero <?= $global === 1 ? 'on' : 'off' ?>">
   <span class="pulse"></span>
   <div>
@@ -1717,6 +1724,7 @@ $cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['d
     }
   });
 })();
+<?php if (in_array($tab, MAIL_TABS, true)) echo MAIL_JS; ?>
 </script>
 </body>
 </html>

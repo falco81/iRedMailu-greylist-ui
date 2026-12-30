@@ -1,0 +1,969 @@
+#!/usr/bin/python3
+"""Mail log indexer and queue helper for iRedMailu-greylist-ui. Runs as root (systemd: greylist-ui-maillog).
+
+Reads the mail logs, groups the lines of every message (Postfix -> Amavis -> Postfix -> mailbox) and stores
+them in the "greylistui" database, which the web interface can only read. The web asks for queue operations
+by inserting a row into queue_action; only the fixed operations below are ever run, on validated queue IDs.
+"""
+import glob
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+import pymysql
+
+CREDENTIALS = '/etc/greylist-ui/maillog.cnf'
+SOURCES = [  # (kind, current file); rotated files next to it are read on the first start
+    ('mail', ['/var/log/maillog', '/var/log/mail.log']),
+    ('lda', ['/var/log/dovecot/lda.log', '/var/log/dovecot/lmtp.log']),
+    ('iredapd', ['/var/log/iredapd/iredapd.log']),
+]
+AMAVIS_CONF = ['/etc/amavisd/amavisd.conf', '/etc/amavis/conf.d/50-user']
+SA_RULES = ['/usr/share/spamassassin/*.cf', '/var/lib/spamassassin/*/*/*.cf', '/etc/mail/spamassassin/*.cf']
+BATCH = 1000
+QUEUE_INTERVAL = 5          # after new log lines
+QUEUE_INTERVAL_IDLE = 60
+
+# Long queue IDs have no vowels, short ones are hexadecimal; neither matches words such as "warning".
+QID = r'(?:[0-9B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{11,20}|[0-9A-F]{6,14})'
+RE_QID = re.compile(r'(%s): (.*)' % QID, re.S)
+RE_QID_ONLY = re.compile(r'%s\Z' % QID)
+MONTHS = {m: i + 1 for i, m in enumerate('Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split())}
+RE_LINE = re.compile(r'(?:([A-Z][a-z]{2}) +(\d+) (\d\d):(\d\d):(\d\d)|(\d{4}-\d\d-\d\dT[\d:]{8})\S*) (\S+) ([^\s\[:]+)(?:\[(\d+)\])?: ?(.*)', re.S)
+RE_CLIENT = re.compile(r'client=(\S+?)\[([0-9a-fA-F.:]+)\]')
+RE_TLS = re.compile(r'TLS connection established (?:from|to) \S+: (\S+) with cipher (\S+)')
+RE_REJECT = re.compile(r'(?:milter-)?reject: (\S+) from (\S*?)\[([0-9a-fA-F.:]+)\](?::\d+)?: (.*)', re.S)
+RE_CLEANUP_REJECT = re.compile(r'(?:milter-)?(reject|discard|hold): (.*?) from (\S*?)\[([0-9a-fA-F.:]+)\]; (.*?): (.*)', re.S)
+RE_DELIVERY = re.compile(r'to=<([^>]*)>,(?: orig_to=<([^>]*)>,)? relay=(.*?),(?: conn_use=\d+,)? delay=([\d.]+), delays=([\d./]+), dsn=([\d.]+), status=(\S+) \((.*)\)\s*\Z', re.S)
+RE_AMAVIS = re.compile(r'\((\S+)\) (Passed|Blocked) ([A-Z][A-Z-]*)(?:-(\d+))?(?:,\d+)?(?: \((.*?)\))?(?: \{([^}]*)\})?, (.*)', re.S)
+RE_IP = re.compile(r'\[([0-9a-fA-F.:]{3,45})\]')
+BAD_VERDICTS = ('SPAM', 'INFECTED', 'BANNED', 'BAD-HEADER')
+SEVERITY = ['CLEAN', 'UNCHECKED', 'BAD-HEADER', 'SPAMMY', 'SPAM', 'BANNED', 'INFECTED']
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS mail (
+  id BIGINT UNSIGNED NOT NULL PRIMARY KEY, ts INT UNSIGNED NOT NULL, last_ts INT UNSIGNED NOT NULL,
+  qid VARCHAR(20) NOT NULL DEFAULT '', direction ENUM('in','out','int') NOT NULL DEFAULT 'in',
+  status ENUM('queued','sent','deferred','bounced','rejected','greylisted','blocked','held','deleted') NOT NULL DEFAULT 'queued',
+  sender VARCHAR(320) NOT NULL DEFAULT '', rcpts TEXT NOT NULL, subject VARCHAR(500) NOT NULL DEFAULT '',
+  from_hdr VARCHAR(500) NOT NULL DEFAULT '', message_id VARCHAR(500) NOT NULL DEFAULT '', mailer VARCHAR(255) NOT NULL DEFAULT '',
+  client_ip VARCHAR(45) NOT NULL DEFAULT '', client_name VARCHAR(255) NOT NULL DEFAULT '', helo VARCHAR(255) NOT NULL DEFAULT '',
+  origin VARCHAR(40) NOT NULL DEFAULT '', sasl_user VARCHAR(320) NOT NULL DEFAULT '', sasl_method VARCHAR(20) NOT NULL DEFAULT '', tls VARCHAR(100) NOT NULL DEFAULT '',
+  size INT UNSIGNED NOT NULL DEFAULT 0, nrcpt INT UNSIGNED NOT NULL DEFAULT 0,
+  verdict VARCHAR(20) NOT NULL DEFAULT '', score FLOAT NULL, virus VARCHAR(500) NOT NULL DEFAULT '',
+  stage VARCHAR(40) NOT NULL DEFAULT '', reason VARCHAR(2000) NOT NULL DEFAULT '',
+  KEY ts (ts), KEY status_ts (status, ts), KEY last_ts (last_ts), KEY message_id (message_id(100)), KEY client_ip (client_ip, ts)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS mail_qid (
+  qid VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, mail_id BIGINT UNSIGNED NOT NULL,
+  removed TINYINT NOT NULL DEFAULT 0, KEY mail_id (mail_id)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii;
+CREATE TABLE IF NOT EXISTS mail_rcpt (
+  mail_id BIGINT UNSIGNED NOT NULL, rcpt VARCHAR(320) NOT NULL, orig_to VARCHAR(320) NOT NULL DEFAULT '',
+  status VARCHAR(12) NOT NULL DEFAULT 'pending', ts INT UNSIGNED NOT NULL DEFAULT 0, attempts INT UNSIGNED NOT NULL DEFAULT 0,
+  relay VARCHAR(320) NOT NULL DEFAULT '', dsn VARCHAR(12) NOT NULL DEFAULT '', response VARCHAR(2000) NOT NULL DEFAULT '',
+  delay FLOAT NOT NULL DEFAULT 0, delays VARCHAR(60) NOT NULL DEFAULT '', tls VARCHAR(100) NOT NULL DEFAULT '', mailbox VARCHAR(255) NOT NULL DEFAULT '',
+  PRIMARY KEY (mail_id, rcpt), KEY rcpt (rcpt(100))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS mail_scan (
+  id BIGINT UNSIGNED NOT NULL PRIMARY KEY, mail_id BIGINT UNSIGNED NOT NULL, ts INT UNSIGNED NOT NULL,
+  am_id VARCHAR(40) NOT NULL DEFAULT '', action VARCHAR(10) NOT NULL DEFAULT '', verdict VARCHAR(20) NOT NULL DEFAULT '',
+  detail VARCHAR(1000) NOT NULL DEFAULT '', tags VARCHAR(255) NOT NULL DEFAULT '', rcpts TEXT NOT NULL, score FLOAT NULL, tests TEXT NOT NULL,
+  autolearn VARCHAR(40) NOT NULL DEFAULT '', autolearn_score FLOAT NULL, dkim VARCHAR(255) NOT NULL DEFAULT '', dkim_new VARCHAR(255) NOT NULL DEFAULT '',
+  quarantine VARCHAR(40) NOT NULL DEFAULT '', ms INT UNSIGNED NOT NULL DEFAULT 0, KEY mail_id (mail_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS mail_log (
+  id BIGINT UNSIGNED NOT NULL PRIMARY KEY, ts INT UNSIGNED NOT NULL, prog VARCHAR(50) NOT NULL, pid INT UNSIGNED NOT NULL DEFAULT 0,
+  mail_id BIGINT UNSIGNED NULL, level TINYINT NOT NULL DEFAULT 0, msg TEXT NOT NULL,
+  KEY ts (ts), KEY mail_id (mail_id), KEY level_ts (level, ts)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS queue (
+  qid VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, state VARCHAR(12) NOT NULL, arrival INT UNSIGNED NOT NULL,
+  size INT UNSIGNED NOT NULL, sender VARCHAR(320) NOT NULL, rcpts MEDIUMTEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS queue_action (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, ts INT UNSIGNED NOT NULL, user VARCHAR(320) NOT NULL, action VARCHAR(12) NOT NULL,
+  ids MEDIUMTEXT NOT NULL, state ENUM('new','running','done','error') NOT NULL DEFAULT 'new', affected INT NOT NULL DEFAULT 0, result MEDIUMTEXT NULL, KEY state (state)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS sa_rule (name VARCHAR(100) NOT NULL PRIMARY KEY, descr VARCHAR(500) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS setting (name VARCHAR(40) NOT NULL PRIMARY KEY, value VARCHAR(255) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS meta (name VARCHAR(255) NOT NULL PRIMARY KEY, value VARCHAR(255) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+MAIL_LIMITS = dict(sender=320, subject=500, from_hdr=500, message_id=500, mailer=255, client_ip=45, client_name=255, helo=255, origin=40,
+                   sasl_user=320, sasl_method=20, tls=100, virus=500, stage=40, reason=2000, verdict=20)
+RCPT_LIMITS = dict(orig_to=320, relay=320, dsn=12, response=2000, delays=60, tls=100, mailbox=255)
+MAIL_COLS = ['ts', 'last_ts', 'qid', 'direction', 'status', 'sender', 'rcpts', 'subject', 'from_hdr', 'message_id', 'mailer', 'client_ip', 'client_name',
+             'helo', 'origin', 'sasl_user', 'sasl_method', 'tls', 'size', 'nrcpt', 'verdict', 'score', 'virus', 'stage', 'reason']
+RCPT_COLS = ['orig_to', 'status', 'ts', 'attempts', 'relay', 'dsn', 'response', 'delay', 'delays', 'tls', 'mailbox']
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def rcpt_new():
+    return dict(orig_to='', status='pending', ts=0, attempts=0, relay='', dsn='', response='', delay=0.0, delays='', tls='', mailbox='')
+
+
+class Mail:
+    """One message as the user sees it: all queue IDs it had on its way are merged into it."""
+
+    def __init__(self, mid, ts):
+        self.id, self.merged, self.dirty, self.stored = mid, None, True, False
+        self.f = dict(ts=ts, last_ts=ts, qid='', direction='in', status='queued', sender='', rcpts='', subject='', from_hdr='', message_id='',
+                      mailer='', client_ip='', client_name='', helo='', origin='', sasl_user='', sasl_method='', tls='', size=0, nrcpt=0,
+                      verdict='', score=None, virus='', stage='', reason='')
+        self.r = {}
+
+    def root(self):
+        m = self
+        while m.merged:
+            m = m.merged
+        return m
+
+    def put(self, **kw):
+        for k, v in kw.items():
+            if k in MAIL_LIMITS:
+                v = v[:MAIL_LIMITS[k]]
+            self.f[k] = v
+        self.dirty = True
+
+    def rcpt(self, addr):
+        addr = addr[:320].lower()
+        self.dirty = True
+        return self.r.setdefault(addr, rcpt_new())
+
+    def settle(self, removed_by=None):
+        """Overall state from the states of the recipients."""
+        f = self.f
+        if f['status'] in ('rejected', 'greylisted', 'deleted') and not self.r_done():
+            return
+        states = {r['status'] for r in self.r.values()} - {'rejected', 'greylisted'}
+        if not states:
+            return
+        if 'deferred' in states:
+            s = 'deferred'
+        elif 'bounced' in states:
+            s = 'bounced'
+        elif 'pending' in states:
+            s = 'queued'
+        elif states == {'blocked'}:
+            s = 'blocked'
+        else:
+            s = 'sent'
+        if f['status'] == 'held' and s in ('queued', 'deferred'):
+            return
+        self.put(status=s)
+        bad = [r for r in self.r.values() if r['status'] in ('deferred', 'bounced', 'blocked')]
+        if bad:
+            self.put(reason=bad[-1]['response'])
+        elif s == 'sent':
+            self.put(reason='')
+
+    def aim(self):
+        """Direction of a message sent from here. Amavis cannot tell: in iRedMail it treats every domain as local."""
+        done = [r for r in self.r.values() if r['relay'] and not re.search(r':100(?:24|26|27)\Z', r['relay'])]
+        if done:
+            self.put(direction='out' if any(re.search(r'\]:\d+\Z', r['relay']) for r in done) else 'int')
+
+    def r_done(self):
+        return any(r['attempts'] for r in self.r.values())
+
+
+class Indexer:
+    def __init__(self, db):
+        self.db = db
+        self.cur = db.cursor()
+        for stmt in SCHEMA.split(';\n'):
+            if stmt.strip():
+                self.cur.execute(stmt)
+        self.cur.execute("SELECT GREATEST(IFNULL((SELECT MAX(id) FROM mail),0), IFNULL((SELECT MAX(id) FROM mail_log),0), IFNULL((SELECT MAX(id) FROM mail_scan),0)) AS n")
+        self.next_id = self.cur.fetchone()['n'] + 1
+        self.byqid = {}      # queue id -> [Mail, removed]
+        self.qdirty = set()
+        self.live = {}       # mail id -> Mail
+        self.logs = []       # lines not written yet: [id, ts, prog, pid, Mail or None, level, msg]
+        self.scans = []
+        self.sess = {}       # (prog, pid) -> dict(rows, mail, tls, ip)
+        self.byip = {}       # client ip -> recent postscreen/dnsblog lines
+        self.moved = []      # (from mail id, Mail)
+        self.late = []       # mailbox/policy lines waiting for their message
+        self.assign = []     # (line id, Mail) for lines that were already written
+        self.positions = {}
+
+    def newid(self):
+        self.next_id += 1
+        return self.next_id - 1
+
+    # ---- messages ----
+
+    def load(self, mid):
+        if mid in self.live:
+            return self.live[mid].root()
+        self.cur.execute('SELECT * FROM mail WHERE id = %s', (mid,))
+        row = self.cur.fetchone()
+        if not row:
+            return None
+        m = Mail(mid, row['ts'])
+        m.f = {k: row[k] for k in MAIL_COLS}
+        self.cur.execute('SELECT * FROM mail_rcpt WHERE mail_id = %s', (mid,))
+        m.r = {x['rcpt']: {k: x[k] for k in RCPT_COLS} for x in self.cur.fetchall()}
+        m.dirty, m.stored = False, True
+        self.live[mid] = m
+        return m
+
+    def create(self, ts, qid=''):
+        m = Mail(self.newid(), ts)
+        m.f['qid'] = qid
+        self.live[m.id] = m
+        if qid:
+            self.link(qid, m)
+        return m
+
+    def link(self, qid, m, removed=0):
+        self.byqid[qid] = [m, removed]
+        self.qdirty.add(qid)
+
+    def find(self, qid):
+        e = self.byqid.get(qid)
+        if e:
+            return e
+        self.cur.execute('SELECT mail_id, removed FROM mail_qid WHERE qid = %s', (qid,))
+        row = self.cur.fetchone()
+        m = self.load(row['mail_id']) if row else None
+        if not m:
+            return None
+        self.byqid[qid] = [m, row['removed']]
+        return self.byqid[qid]
+
+    def get(self, qid, ts):
+        e = self.find(qid)
+        return e[0].root() if e else self.create(ts, qid)
+
+    def merge(self, child, root):
+        child, root = child.root(), root.root()
+        if child is root:
+            return
+        for addr, r in child.r.items():
+            if addr not in root.r or root.r[addr]['status'] == 'pending':
+                keep = root.r.get(addr)
+                root.r[addr] = r
+                if keep and keep['orig_to'] and not r['orig_to']:
+                    r['orig_to'] = keep['orig_to']
+        for k in ('subject', 'message_id', 'sender', 'from_hdr'):
+            if not root.f[k] and child.f[k]:
+                root.f[k] = child.f[k]
+        root.f['ts'] = min(root.f['ts'], child.f['ts'])
+        root.f['last_ts'] = max(root.f['last_ts'], child.f['last_ts'])
+        root.dirty = True
+        child.merged = root
+        for qid, e in self.byqid.items():
+            if e[0] is child:
+                e[0] = root
+                self.qdirty.add(qid)
+        if child.stored:
+            self.moved.append((child.id, root))
+        self.live.pop(child.id, None)
+        root.settle()
+
+    def attach(self, qid, parent, ts):
+        """qid is a later stage of the parent message."""
+        e = self.find(qid)
+        if e and not e[1]:
+            self.merge(e[0], parent)
+        elif not e:
+            self.link(qid, parent)
+        elif e[0].root() is not parent.root():
+            self.merge(e[0], parent)
+
+    # ---- lines ----
+
+    def line(self, kind, ts, prog, pid, msg):
+        level = 0
+        if re.match(r'(?:%s: )?warning: ' % QID, msg):
+            level = 1
+        elif re.match(r'(?:fatal|panic|error): ', msg) or ' (!)' in msg[:20]:
+            level = 2
+        prog = {'lda': 'dovecot', 'iredapd': 'iredapd'}.get(kind, prog)    # may be "journal" or "python3" there
+        row = [self.newid(), ts, prog[:50], pid, None, level, msg]
+        self.logs.append(row)
+        try:
+            if kind != 'mail':
+                self.late.append((time.time(), kind, row))
+            elif prog.startswith('postfix'):
+                self.postfix(row, ts, prog, pid, msg)
+            elif prog.startswith('amavis'):
+                self.amavis(row, ts, msg)
+        except pymysql.MySQLError:
+            raise
+        except Exception as e:  # one strange line must not stop the indexer; the line itself is kept
+            log('cannot parse a %s line: %r' % (prog, e))
+
+    def bind(self, row, m):
+        row[4] = m
+        self.assign.append((row[0], m))
+        m.f['last_ts'] = max(m.f['last_ts'], row[1])
+        m.f['ts'] = min(m.f['ts'], row[1])
+        m.dirty = True
+
+    def session_line(self, s, row):
+        if s['mail']:
+            self.bind(row, s['mail'].root())
+        else:
+            s['rows'].append(row)
+
+    def begin(self, s, m):
+        """The lines of an SMTP session that came before its message belong to the message."""
+        for r in s['rows']:
+            self.bind(r, m)
+        s['rows'] = []
+        s['mail'] = m
+        if s['tls'] and not m.f['tls']:
+            m.put(tls=s['tls'])
+        for r in self.byip.pop(s['ip'], []):
+            if row_recent(r, m):
+                self.bind(r, m)
+
+    def postfix(self, row, ts, prog, pid, msg):
+        service = prog.split('/')[-1]
+        server = service == 'smtpd'
+        key = (prog, pid)
+        s = self.sess.get(key)
+        if s is None or (server and msg.startswith('connect from ')):
+            s = self.sess[key] = dict(rows=[], mail=None, tls='', ip='', rtls='', ts=ts)
+            if server:
+                m = RE_IP.search(msg)
+                s['ip'] = m.group(1) if m else ''
+        s['ts'] = ts
+        tls = RE_TLS.search(msg)
+        if tls:
+            s['tls'] = '%s %s' % tls.groups()
+
+        if service in ('postscreen', 'dnsblog'):
+            ip = RE_IP.search(msg) if service == 'postscreen' else re.match(r'addr (\S+) listed', msg)
+            if msg.startswith('NOQUEUE: '):
+                self.reject(row, ts, prog, msg[9:], None)
+            elif ip:
+                self.byip.setdefault(ip.group(1), []).append(row)
+                del self.byip[ip.group(1)][:-20]
+            return
+        if msg.startswith('NOQUEUE: '):
+            self.reject(row, ts, prog, msg[9:], s)
+            return
+        q = RE_QID.match(msg)
+        if not q:
+            if server:
+                self.session_line(s, row)
+            elif tls or 'offered' in msg or 'certificate' in msg or msg.startswith('connect to '):
+                s['rows'].append(row)
+                del s['rows'][:-10]
+            return
+        qid, rest = q.groups()
+
+        client = RE_CLIENT.match(rest)
+        if client or rest.startswith('uid='):
+            e = self.find(qid)
+            if e and e[1]:                                   # a short queue ID that is used again
+                self.byqid.pop(qid)
+                e = None
+            parent = re.search(r'\borig(?:_queue)?_id=(%s)' % QID, rest)
+            if not e and parent and self.find(parent.group(1)):
+                self.link(qid, self.find(parent.group(1))[0].root())
+            m = self.get(qid, ts)
+            if not parent and not m.f['origin']:
+                if client:
+                    m.put(client_name=client.group(1), client_ip=client.group(2), origin='/'.join(prog.split('/')[1:-1]) or 'smtp')
+                    sasl = re.search(r'sasl_method=(\S+?), sasl_username=(\S+)', rest)
+                    if sasl:
+                        m.put(sasl_method=sasl.group(1), sasl_user=sasl.group(2), direction='out')
+                else:
+                    m.put(origin='local', direction='out')
+            if server:
+                self.begin(s, m)
+            self.bind(row, m)
+            return
+
+        m = self.get(qid, ts)
+        if s['rows'] and not server:
+            for r in s['rows']:
+                self.bind(r, m)
+            s['rows'] = []
+        self.bind(row, m)
+        f = m.f
+        if service == 'cleanup':
+            if not f['origin'] and not m.stored and not f['message_id']:   # written by Postfix itself: a bounce or a notice
+                m.put(origin='postfix', direction='int')
+            x = re.match(r'(?:resent-)?message-id=(.*)', rest)
+            if x:
+                if not f['message_id']:
+                    m.put(message_id=x.group(1).strip())
+                return
+            x = re.match(r'warning: header Subject: (.*?) from \S+\[', rest)
+            if x and not f['subject']:
+                m.put(subject=x.group(1))
+            x = RE_CLEANUP_REJECT.match(rest)
+            if x:
+                m.put(stage=x.group(1), reason=x.group(6))
+                m.put(status={'reject': 'rejected', 'hold': 'held', 'discard': 'blocked'}[x.group(1)])
+                self.envelope(m, x.group(5))
+        elif service == 'qmgr':
+            x = re.match(r'from=<([^>]*)>, size=(\d+), nrcpt=(\d+)', rest)
+            if x:
+                if f['qid'] == qid:
+                    m.put(sender=x.group(1), size=int(x.group(2)), nrcpt=int(x.group(3)))
+                if f['status'] in ('held', 'deleted'):
+                    m.put(status='queued')
+                    m.settle()
+            elif rest.startswith('removed'):
+                self.byqid[qid][1] = 1
+                self.qdirty.add(qid)
+            elif 'expired' in rest:
+                for r in m.r.values():
+                    if r['status'] == 'deferred':
+                        r['status'] = 'bounced'
+                m.settle()
+        elif service == 'postsuper':
+            if rest.startswith('removed'):
+                self.byqid[qid][1] = 1
+                self.qdirty.add(qid)
+                for r in m.r.values():
+                    if r['status'] in ('pending', 'deferred'):
+                        r['status'] = 'deleted'
+                m.put(status='deleted')
+            elif 'placed on hold' in rest:
+                m.put(status='held')
+            elif 'released from hold' in rest:
+                m.put(status='queued')
+                m.settle()
+        else:
+            d = RE_DELIVERY.match(rest)
+            if d:
+                self.delivery(m, s, ts, prog, d)
+            elif server:
+                self.reject(row, ts, prog, rest, s, m)
+
+    def delivery(self, m, s, ts, prog, d):
+        to, orig, relay, delay, delays, dsn, status, resp = d.groups()
+        state = {'sent': 'sent', 'deferred': 'deferred', 'bounced': 'bounced', 'expired': 'bounced', 'undeliverable': 'bounced'}.get(status, 'sent')
+        to_filter = prog.startswith('postfix/amavis') or re.search(r':100(?:24|26|27)\Z', relay)
+        nxt = re.search(r'(?:queued|forwarded) as (%s)\b' % QID, resp) if (to_filter or resp.startswith('forwarded as')) else None
+        if to_filter and state == 'sent' and nxt:
+            r = m.rcpt(to)
+            if orig:
+                r['orig_to'] = orig[:320]
+            self.attach(nxt.group(1), m, ts)
+            return
+        if to_filter and state == 'sent' and 'discarded' in resp:
+            state = 'blocked'
+        r = m.rcpt(to)
+        r.update(status=state, ts=ts, attempts=r['attempts'] + 1, relay=relay[:320], dsn=dsn, response=resp[:2000], delay=float(delay), delays=delays[:60])
+        if orig:
+            r['orig_to'] = orig[:320]
+        if s['tls'] and 'TLS' in s['tls'] and not to_filter:
+            r['tls'] = s['tls'][:100]
+        s['tls'] = ''
+        if nxt:
+            self.attach(nxt.group(1), m, ts)
+        if m.f['direction'] != 'in' and not to_filter:
+            m.aim()
+        m.settle()
+
+    def envelope(self, m, text):
+        x = re.search(r'\bfrom=<([^>]*)>', text)
+        if x and not m.f['sender']:
+            m.put(sender=x.group(1))
+        x = re.search(r'\bhelo=<([^>]*)>', text)
+        if x:
+            m.put(helo=x.group(1))
+        x = re.search(r'\bto=<([^>]*)>', text)
+        return x.group(1) if x else ''
+
+    def reject(self, row, ts, prog, text, s, m=None):
+        x = RE_REJECT.match(text)
+        if not x:
+            if s is not None and m is None:
+                self.session_line(s, row)
+            return
+        stage, name, ip, rest = x.groups()
+        reason = re.split(r'[;,] from=<', rest)[0]
+        code = re.match(r'(\d)\d\d ', rest)
+        whole = m is None or stage in ('MAIL', 'DATA', 'END-OF-MESSAGE')   # otherwise only this recipient was refused
+        if m is None:
+            m = self.create(ts)
+            m.put(client_name=name or 'unknown', client_ip=ip, origin='/'.join(prog.split('/')[1:-1]) or prog.split('/')[-1].replace('smtpd', 'smtp'))
+        to = self.envelope(m, rest[len(reason):])
+        grey = code and code.group(1) == '4' and re.search(r'policy rejection, please try again|greylist', reason, re.I)
+        if to:
+            m.rcpt(to).update(status='greylisted' if grey else 'rejected', ts=ts, dsn=(re.match(r'\d{3} (\d\.\d+\.\d+)', rest) or [0, ''])[1], response=reason[:2000])
+        if whole:
+            m.put(status='greylisted' if grey else 'rejected', stage=stage, reason=reason)
+        if s is not None:
+            self.begin(s, m)
+        else:
+            for r in self.byip.pop(ip, []):
+                if row_recent(r, m):
+                    self.bind(r, m)
+        self.bind(row, m)
+
+    def amavis(self, row, ts, msg):
+        x = RE_AMAVIS.match(msg)
+        if not x:
+            return
+        am_id, action, verdict, _, detail, tags, rest = x.groups()
+
+        def field(name, pat=r'([^,]*)'):
+            v = re.search(r', %s: ?%s(?:,|\Z)' % (name, pat), rest)
+            return v.group(1) if v else ''
+        env = re.search(r'<([^>]*)> -> (<[^>]*>(?:,<[^>]*>)*)', rest)
+        rcpts = re.findall(r'<([^>]*)>', env.group(2)) if env else []
+        nxt = re.findall(QID, field('queued_as'))
+        m = None
+        e = self.find(field('Queue-ID')) if field('Queue-ID') else None
+        if e:
+            m = e[0].root()
+        else:  # mail submitted with sendmail: Amavis does not know the first queue ID
+            mid = field('Message-ID')
+            for c in list(self.live.values())[::-1]:
+                if mid and c.f['message_id'] == mid and c.f['qid'] not in nxt and ts - c.f['ts'] < 3600:
+                    m = c.root()
+                    break
+        if m is None:
+            m = self.get(nxt[0], ts) if nxt else None
+        if m is None:
+            return
+        self.bind(row, m)
+        for q in nxt:
+            self.attach(q, m, ts)
+        if tags is None and detail is None and ', Tests: ' not in rest:   # second line, one per recipient, nothing new in it
+            return
+        score = re.match(r'-?[\d.]+', field('Hits'))
+        score = float(score.group(0)) if score and score.group(0) not in ('-', '.') else None
+        tests = re.search(r', Tests: \[([^\]]*)\]', rest)
+        num = re.search(r', autolearnscore=(-?[\d.]+)', rest)
+        ms = re.search(r', (\d+) ms\s*\Z', rest)
+        one = lambda n: (re.search(r', %s=([^,\s]+)' % n, rest) or ['', ''])[1]
+        self.scans.append([self.newid(), m, ts, am_id, action, verdict, (detail or '')[:1000], (tags or '')[:255], ' '.join(rcpts), score,
+                           tests.group(1) if tests else '', one('autolearn')[:40], float(num.group(1)) if num else None, one('dkim_sd')[:255],
+                           one('dkim_new')[:255], field('mail_id')[:40], int(ms.group(1)) if ms else 0])
+        f = m.f
+        if SEVERITY.index(verdict) >= SEVERITY.index(f['verdict']) if verdict in SEVERITY and f['verdict'] in SEVERITY else True:
+            m.put(verdict=verdict)
+        if score is not None and (f['score'] is None or score > f['score']):
+            m.put(score=score)
+        if verdict in ('INFECTED', 'BANNED') and detail:
+            m.put(virus=detail)
+        subj = re.search(r', Subject: "(.*?)"(?=, From: |, helo=|, Tests: |, \d+ ms|, size)', rest, re.S)
+        if subj:
+            m.put(subject=re.sub(r' \(raw: .*\)\Z', '', subj.group(1), flags=re.S).replace('\\"', '"'))
+        frm = re.search(r'", From: (.*?)(?=, X-Mailer: |, User-Agent: |, helo=|, Tests: |, \d+ ms)', rest, re.S)
+        if frm:
+            m.put(from_hdr=frm.group(1))
+        mailer = re.search(r', (?:X-Mailer|User-Agent): (.*?), helo=', rest, re.S)
+        if mailer:
+            m.put(mailer=mailer.group(1))
+        helo = one('helo')
+        if helo and not f['helo']:
+            m.put(helo=helo)
+        if env and not f['sender']:
+            m.put(sender=env.group(1))
+        if ', ORIGINATING' in msg and f['direction'] == 'in':
+            m.put(direction='out')
+            m.aim()
+        if action == 'Blocked' and verdict in BAD_VERDICTS:
+            for a in rcpts:
+                r = m.rcpt(a)
+                if r['status'] == 'pending':
+                    r.update(status='blocked', ts=ts)
+            m.settle()
+
+    # ---- lines from Dovecot and iRedAPD: matched to a message that is already stored ----
+
+    def match_late(self, kind, row):
+        ts, msg = row[1], row[6]
+        if kind == 'lda':
+            mid = re.search(r', msgid=(<[^>]*>|\S+?),? ', msg)
+            rcpt = re.search(r'(?:lda|lmtp)\(([^)<]+)\)', msg)
+            if not mid or not rcpt:
+                return None
+            self.cur.execute('SELECT m.id FROM mail m JOIN mail_rcpt r ON r.mail_id = m.id AND r.rcpt = %s WHERE m.message_id = %s '
+                             'AND m.ts <= %s ORDER BY m.ts DESC LIMIT 1', (rcpt.group(1), mid.group(1), ts + 5))
+            hit = self.cur.fetchone()
+            if not hit:
+                return None
+            m = self.load(hit['id'])
+            box = re.search(r"mailbox '([^']*)'|saved mail to (\S+)", msg)
+            if box:
+                m.rcpt(rcpt.group(1))['mailbox'] = (box.group(1) or box.group(2))[:255]
+            subj = re.search(r', subject=(.*), msgid=', msg)
+            if subj and not m.f['subject']:
+                m.put(subject=subj.group(1))
+            return m
+        ip = RE_IP.search(msg)
+        who = re.search(r' [-=]> (\S+@[^\s,]+)', msg)
+        if not ip:
+            return None
+        if not who:      # e.g. the reason why greylisting was skipped: only the address of the client is known
+            self.cur.execute('SELECT id FROM mail WHERE client_ip = %s AND ts BETWEEN %s AND %s ORDER BY ABS(CAST(ts AS SIGNED) - %s) LIMIT 1', (ip.group(1), ts - 10, ts + 10, ts))
+            hit = self.cur.fetchone()
+            return self.load(hit['id']) if hit else None
+        self.cur.execute('SELECT m.id FROM mail m JOIN mail_rcpt r ON r.mail_id = m.id AND (r.rcpt = %s OR r.orig_to = %s) WHERE m.client_ip = %s '
+                         'AND m.ts BETWEEN %s AND %s ORDER BY m.ts DESC LIMIT 1', (who.group(1), who.group(1), ip.group(1), ts - 60, ts + 60))
+        hit = self.cur.fetchone()
+        return self.load(hit['id']) if hit else None
+
+    def settle_late(self, final=False):
+        keep = []
+        for since, kind, row in self.late:
+            m = self.match_late(kind, row)
+            if m:
+                self.bind(row, m)
+            elif not final and time.time() - since < 60 and time.time() - row[1] < 600:
+                keep.append((since, kind, row))
+        self.late = keep
+
+    # ---- writing ----
+
+    def flush(self):
+        c = self.cur
+        self.write_mails()
+        if self.late:
+            self.settle_late()
+            self.write_mails()
+        if self.logs:
+            c.executemany('INSERT INTO mail_log (id, ts, prog, pid, mail_id, level, msg) VALUES (%s,%s,%s,%s,%s,%s,%s)',
+                          [(r[0], r[1], r[2], r[3], r[4].root().id if r[4] else None, r[5], r[6][:16000]) for r in self.logs])
+        fresh = {r[0] for r in self.logs}
+        old = [(m.root().id, i) for i, m in self.assign if i not in fresh]
+        if old:
+            c.executemany('UPDATE mail_log SET mail_id = %s WHERE id = %s', old)
+        if self.scans:
+            c.executemany('INSERT INTO mail_scan (id, mail_id, ts, am_id, action, verdict, detail, tags, rcpts, score, tests, autolearn, autolearn_score, '
+                          'dkim, dkim_new, quarantine, ms) VALUES (' + ','.join(['%s'] * 17) + ')', [(x[0], x[1].root().id, *x[2:]) for x in self.scans])
+        for name, value in self.positions.items():
+            c.execute('REPLACE INTO meta (name, value) VALUES (%s, %s)', (name, value))
+        self.db.commit()
+        self.logs, self.scans, self.assign, self.positions = [], [], [], {}
+        now = max([s['ts'] for s in self.sess.values()] or [0])
+        if len(self.sess) > 2000:
+            self.sess = {k: s for k, s in self.sess.items() if now - s['ts'] < 3600}
+        if len(self.byip) > 5000:
+            self.byip.clear()
+        if len(self.live) > 5000:
+            self.live.clear()
+            self.byqid.clear()
+
+    def write_mails(self):
+        c = self.cur
+        for old, root in self.moved:
+            for t in ('mail_log', 'mail_scan', 'mail_qid'):
+                c.execute('UPDATE %s SET mail_id = %%s WHERE mail_id = %%s' % t, (root.root().id, old))
+            c.execute('DELETE FROM mail_rcpt WHERE mail_id = %s', (old,))
+            c.execute('DELETE FROM mail WHERE id = %s', (old,))
+        self.moved = []
+        dirty = [m for m in self.live.values() if m.dirty]
+        if dirty:
+            for m in dirty:
+                m.f['rcpts'] = ' '.join(sorted(set(m.r) | {r['orig_to'] for r in m.r.values() if r['orig_to']}))[:60000]
+            c.executemany('REPLACE INTO mail (id, %s) VALUES (%s)' % (', '.join(MAIL_COLS), ','.join(['%s'] * (len(MAIL_COLS) + 1))),
+                          [(m.id, *[m.f[k] for k in MAIL_COLS]) for m in dirty])
+            rows = [(m.id, a, *[r[k] for k in RCPT_COLS]) for m in dirty for a, r in m.r.items()]
+            if rows:
+                c.executemany('REPLACE INTO mail_rcpt (mail_id, rcpt, %s) VALUES (%s)' % (', '.join(RCPT_COLS), ','.join(['%s'] * (len(RCPT_COLS) + 2))), rows)
+            for m in dirty:
+                m.dirty, m.stored = False, True
+        if self.qdirty:
+            c.executemany('REPLACE INTO mail_qid (qid, mail_id, removed) VALUES (%s,%s,%s)',
+                          [(q, self.byqid[q][0].root().id, self.byqid[q][1]) for q in self.qdirty if q in self.byqid])
+            self.qdirty = set()
+
+
+def row_recent(row, m):
+    return abs(m.f['ts'] - row[1]) < 120
+
+
+class Tail:
+    """Follows one log file through rotation. The position is stored with the parsed data."""
+
+    def __init__(self, kind, path, saved):
+        self.kind, self.path, self.name = kind, path, 'pos:' + path
+        self.fh, self.todo, self.inode = None, [], None
+        rotated = sorted((p for p in glob.glob(path + '-*') + glob.glob(path + '.[0-9]*')), key=os.path.getmtime)
+        inode, offset = (int(x) for x in saved.split(':')) if saved else (None, 0)
+        if inode is None:
+            self.todo = [(p, 0) for p in rotated]
+        elif not (os.path.exists(path) and os.stat(path).st_ino == inode):
+            pos = [i for i, p in enumerate(rotated) if os.stat(p).st_ino == inode]
+            if pos:
+                self.todo = [(rotated[pos[0]], offset)] + [(p, 0) for p in rotated[pos[0] + 1:]]
+            offset = 0
+        self.todo.append((path, offset))
+        self.guard = time.time() + 86400
+
+    def open_next(self):
+        while self.todo:
+            path, offset = self.todo.pop(0)
+            try:
+                self.fh = gzip.open(path, 'rb') if path.endswith('.gz') else open(path, 'rb')
+                st = os.stat(path)
+            except OSError:
+                self.fh = None
+                if path == self.path:           # not created yet
+                    self.todo = [(path, 0)]
+                    return False
+                continue
+            if offset > st.st_size and not path.endswith('.gz'):
+                offset = 0
+            self.fh.seek(offset)
+            self.inode, self.guard = st.st_ino, st.st_mtime + 86400
+            self.offset, self.current = offset, path == self.path
+            return True
+        return False
+
+    def lines(self, limit):
+        out = []
+        while len(out) < limit:
+            if self.fh is None and not self.open_next():
+                break
+            if self.current:
+                self.guard = time.time() + 86400
+            try:
+                raw = self.fh.readline(200000)
+            except (OSError, EOFError) as e:     # damaged archive
+                log('cannot read a rotated log: %s' % e)
+                raw = b''
+            if raw.endswith(b'\n') or (raw and not self.current):
+                self.offset += len(raw)
+                out.append(raw.decode('utf-8', 'replace').rstrip('\r\n'))
+                continue
+            if raw and len(raw) < 200000:        # the last line is still being written
+                self.fh.seek(self.offset)
+            if raw and len(raw) >= 200000:
+                self.offset += len(raw)
+                continue
+            if self.current:
+                try:
+                    st = os.stat(self.path)
+                except OSError:
+                    break
+                if st.st_ino == self.inode and st.st_size >= self.offset:
+                    break
+                if raw:
+                    break
+                self.todo = [(self.path, 0)]
+            self.fh.close()
+            self.fh = None
+        return out
+
+    def parse(self, line):
+        x = RE_LINE.match(line)
+        if not x:
+            return None
+        mon, day, hh, mm, ss, iso, _, prog, pid, msg = x.groups()
+        try:
+            if iso:
+                ts = time.mktime(time.strptime(iso, '%Y-%m-%dT%H:%M:%S'))
+            else:                                # no year in the log: the newest one that is not in the future
+                year = time.localtime(self.guard - 86400).tm_year
+                for y in (year + 1, year, year - 1):
+                    ts = time.mktime((y, MONTHS[mon], int(day), int(hh), int(mm), int(ss), 0, 0, -1))
+                    if ts <= self.guard:
+                        break
+        except (KeyError, ValueError, OverflowError):
+            return None
+        return int(ts), prog, min(int(pid or 0), 4294967295), msg
+
+    def position(self):
+        return '%d:%d' % (self.inode, self.offset) if self.fh is not None else None
+
+
+# ================= queue =================
+
+def run(args, stdin=None):
+    p = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, universal_newlines=True, errors='replace')
+    err = '\n'.join(x for x in p.stderr.splitlines() if 'inet_protocols' not in x)
+    return p.returncode, p.stdout, err
+
+
+def read_queue():
+    rc, out, err = run(['postqueue', '-j'])
+    if rc != 0:
+        raise RuntimeError(err or 'postqueue failed')
+    return [json.loads(x) for x in out.splitlines() if x.strip()]
+
+
+def store_queue(db, last):
+    rows = []
+    for q in read_queue():
+        rows.append((q['queue_id'], q['queue_name'], q['arrival_time'], q['message_size'], q.get('sender', '')[:320],
+                     json.dumps([[r.get('address', ''), r.get('delay_reason', '')] for r in q.get('recipients', [])], ensure_ascii=False)))
+    rows = list({r[0]: r for r in rows}.values())
+    with db.cursor() as c:
+        if rows != last:
+            c.execute('DELETE FROM queue')
+            if rows:
+                c.executemany('INSERT INTO queue (qid, state, arrival, size, sender, rcpts) VALUES (%s,%s,%s,%s,%s,%s)', rows)
+        c.execute("REPLACE INTO meta (name, value) VALUES ('queue_time', %s)", (int(time.time()),))
+    db.commit()
+    return rows
+
+
+def queue_action(action, ids):
+    """Returns (number of messages, text)."""
+    queue = {q['queue_id']: q['queue_name'] for q in read_queue()}
+    ids = list(queue) if ids == 'ALL' else [i for i in json.loads(ids) if isinstance(i, str) and RE_QID_ONLY.match(i) and i in queue]
+    if not ids:
+        return 0, ''
+    lines = '\n'.join(ids) + '\n'
+    if action == 'headers':
+        rc, out, err = run(['postcat', '-qeh', ids[0]])
+        if rc != 0:
+            raise RuntimeError(err)
+        return 1, out[:200000]
+    if action == 'send':
+        held = [i for i in ids if queue[i] == 'hold']
+        if held:
+            run(['postsuper', '-H', '-'], '\n'.join(held) + '\n')
+        if len(ids) == len(queue) and len(ids) > 50:
+            rc, _, err = run(['postqueue', '-f'])
+        else:
+            err = '\n'.join(filter(None, (run(['postqueue', '-i', i])[2] for i in ids)))
+        return len(ids), err
+    flag = {'delete': '-d', 'hold': '-h', 'release': '-H', 'requeue': '-r'}[action]
+    rc, _, err = run(['postsuper', flag, '-'], lines)
+    if rc != 0:
+        raise RuntimeError(err)
+    n = re.search(r'postsuper: [A-Z][a-z ]+: (\d+) message', err)
+    return int(n.group(1)) if n else 0, err
+
+
+def do_actions(db):
+    with db.cursor() as c:
+        c.execute("SELECT id, action, ids FROM queue_action WHERE state = 'new' ORDER BY id LIMIT 20")
+        todo = c.fetchall()
+        for a in todo:
+            c.execute("UPDATE queue_action SET state = 'running' WHERE id = %s", (a['id'],))
+            db.commit()
+            try:
+                n, text = queue_action(a['action'], a['ids'])
+                state = 'done'
+            except Exception as e:
+                n, text, state = 0, str(e), 'error'
+            c.execute('UPDATE queue_action SET state = %s, affected = %s, result = %s WHERE id = %s', (state, n, text, a['id']))
+            db.commit()
+            log('queue action %s: %s, %d message(s)' % (a['action'], state, n))
+    db.commit()
+    return bool(todo)
+
+
+# ================= housekeeping =================
+
+def load_facts(db):
+    rules = {}
+    for pattern in SA_RULES:
+        for path in sorted(glob.glob(pattern)):
+            try:
+                with open(path, encoding='utf-8', errors='replace') as fh:
+                    for line in fh:
+                        x = re.match(r'\s*describe\s+(\w+)\s+(.+)', line)
+                        if x:
+                            rules[x.group(1)[:100]] = x.group(2).strip()[:500]
+            except OSError:
+                pass
+    levels = {}
+    for path in AMAVIS_CONF:
+        if os.path.exists(path):
+            with open(path, encoding='utf-8', errors='replace') as fh:
+                for x in re.finditer(r'(?m)^\s*\$sa_(tag|tag2|kill)_level_deflt\s*=\s*(-?[\d.]+)', fh.read()):
+                    levels['sa_' + x.group(1)] = x.group(2)
+    with db.cursor() as c:
+        c.execute('DELETE FROM sa_rule')
+        if rules:
+            c.executemany('INSERT IGNORE INTO sa_rule (name, descr) VALUES (%s, %s)', list(rules.items()))
+        for k, v in levels.items():
+            c.execute('REPLACE INTO meta (name, value) VALUES (%s, %s)', (k, v))
+    db.commit()
+
+
+def purge(db):
+    with db.cursor() as c:
+        c.execute("SELECT value FROM setting WHERE name = 'retention'")
+        row = c.fetchone()
+        days = int(row['value']) if row and row['value'].isdigit() else 365
+        c.execute("DELETE FROM queue_action WHERE ts < %s", (time.time() - 90 * 86400,))
+        db.commit()
+        if days == 0:
+            return
+        limit = int(time.time()) - days * 86400
+        while True:
+            c.execute('SELECT id FROM mail WHERE last_ts < %s LIMIT 1000', (limit,))
+            ids = [r['id'] for r in c.fetchall()]
+            if not ids:
+                break
+            for t, col in (('mail_rcpt', 'mail_id'), ('mail_scan', 'mail_id'), ('mail_qid', 'mail_id'), ('mail_log', 'mail_id'), ('mail', 'id')):
+                c.execute('DELETE FROM %s WHERE %s IN %%s' % (t, col), (ids,))
+            db.commit()
+        while c.execute('DELETE FROM mail_log WHERE ts < %s AND mail_id IS NULL LIMIT 5000', (limit,)):
+            db.commit()
+    db.commit()
+
+
+def main():
+    if sys.argv[1:] in (['-h'], ['--help']):
+        print('Mail log indexer of iRedMailu-greylist-ui. Started by systemd: systemctl status greylist-ui-maillog')
+        return
+    db = pymysql.connect(read_default_file=CREDENTIALS, database='greylistui', charset='utf8mb4', cursorclass=pymysql.cursors.DictCursor)
+    ix = Indexer(db)
+    ix.cur.execute("UPDATE queue_action SET state = 'error', result = 'interrupted' WHERE state = 'running'")
+    ix.cur.execute("SELECT name, value FROM meta WHERE name LIKE 'pos:%'")
+    saved = {r['name']: r['value'] for r in ix.cur.fetchall()}
+    db.commit()
+    tails = []
+    for kind, paths in SOURCES:
+        path = next((p for p in paths if os.path.exists(p)), paths[0])
+        tails.append(Tail(kind, path, saved.get('pos:' + path)))
+    log('started, following ' + ', '.join(t.path for t in tails))
+    queue_rows, queue_time, facts_next, beat, news = None, 0, 0, 0, True
+    while True:
+        busy = False
+        for t in tails:
+            batch = t.lines(BATCH)
+            for line in batch:
+                p = t.parse(line)
+                if p:
+                    ix.line(t.kind, *p)
+                    news = news or not p[1].endswith('/postqueue')     # its own warnings do not count
+            if batch and t.position():
+                ix.positions[t.name] = t.position()
+            if len(batch) >= BATCH:      # read the history of one source completely before the next one
+                busy = True
+                break
+        now = time.time()
+        if now - beat >= 5:
+            ix.positions['heartbeat'] = str(int(now))
+            ix.positions['backlog'] = '1' if busy else '0'
+            beat = now
+        ix.flush()
+        if do_actions(db) or now - queue_time >= (QUEUE_INTERVAL if news else QUEUE_INTERVAL_IDLE):
+            try:
+                queue_rows = store_queue(db, queue_rows)
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+                log('cannot read the queue: %s' % e)
+            queue_time, news = time.time(), False
+        if now >= facts_next:
+            load_facts(db)
+            if not busy:
+                purge(db)
+                facts_next = now + 6 * 3600
+            else:
+                facts_next = now + 60
+        if not busy:
+            time.sleep(0.7)
+
+
+if __name__ == '__main__':
+    main()

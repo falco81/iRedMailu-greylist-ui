@@ -1,12 +1,24 @@
 # iRedMailu-greylist-ui
 
-A small, self-hosted web interface for managing **greylisting in [iRedMail](https://www.iredmail.org/)**.
+A self-hosted web interface for **[iRedMail](https://www.iredmail.org/)**: the complete **mail log** with spam and virus diagnostics, the **mail queue**, and **greylisting**.
 
-The open-source edition of iRedAdmin has no greylisting settings, so greylisting is normally managed with `greylisting_admin.py` on the command line or directly in SQL. This UI covers the day-to-day tasks in the browser and signs you in with your existing **iRedAdmin global administrator** account.
+The open-source edition of iRedAdmin has no greylisting settings, no mail log and no queue management, so these tasks normally mean reading log files and typing commands. This UI covers them in the browser and signs you in with your existing **iRedAdmin global administrator** account.
 
-![Rules](docs/screenshots/rules.png)
+![Mail log](docs/screenshots/mail.png)
 
 ## Features
+
+### Mail
+
+- **Mail log:** every message the server received, sent or refused, with a chart, quick filters (incoming, outgoing, internal, spam, rejected, delayed…), any time range, and search by address, subject, message ID, queue ID, IP address or server answer. The list updates live.
+- **Message details:** the complete path of a message through Postfix, Amavis and Dovecot, the answer of the destination server, the folder it was stored in, encryption, sign-in, and how long each step took.
+- **Spam diagnostics:** the score against the limits of your server, and every SpamAssassin rule that matched, with its points and a description.
+- **Virus check:** the result, the name of the virus or the banned attachment, and the quarantine ID.
+- **Queue:** all waiting messages with the reason of the delay. Send now, hold, release, requeue or delete one message, the selected ones, or send or delete all. The headers of a queued message can be shown. Every operation is recorded with the user who asked for it.
+- **Server log:** the raw lines of Postfix, Amavis, ClamAV, Dovecot delivery and iRedAPD, searchable and live. A line links to its message.
+- **History:** messages stay in the history for as long as you choose in the settings (1 year by default). The logs that are still on the server are imported on the first start.
+
+### Greylisting
 
 - **Server-wide switch** to turn greylisting on or off for the whole server.
 - **Rules:** turn greylisting on or off per recipient (`@domain.com`, `user@domain.com`) and per sender (domain, address, IP or CIDR network). Priorities are set exactly as iRedAPD expects them.
@@ -14,13 +26,20 @@ The open-source edition of iRedAdmin has no greylisting settings, so greylisting
 - **SPF domains:** trusted domains whose SPF-listed servers skip greylisting. Click a domain for a live SPF analysis: its record, how includes resolve, where each address is stored, and a plain explanation of why a domain has 0 addresses of its own. **Resolve now** stores the addresses at once, the same way the hourly cron job does.
 - **Reverse DNS:** block or allow sending servers by their reverse DNS name.
 - **Delayed mail:** what greylisting is holding right now, plus the senders that already passed. Click a message for its details: a timeline of when the retry is accepted and when the record expires, the server's reverse DNS, a checklist of why it was delayed (exceptions, trusted domains, the sender's live SPF record), and one-click fixes.
+
+### General
+
 - **Live search** in every list (press `/` to focus, `Esc` to clear).
 - **Online updates:** check for new versions in the settings and install them from the browser. Every release is signed, and the signature is verified before anything is installed.
 - **English and Czech** interface (English by default).
 - **Dark UI** with in-app confirmation dialogs.
 
-| Delayed message details | SPF domain details |
+| Spam diagnostics | Queue |
 | --- | --- |
+| ![Message details](docs/screenshots/message.png) | ![Queue](docs/screenshots/queue.png) |
+| **Server log** | **Greylisting rules** |
+| ![Server log](docs/screenshots/log.png) | ![Rules](docs/screenshots/rules.png) |
+| **Delayed message details** | **SPF domain details** |
 | ![Delayed message](docs/screenshots/delayed-detail.png) | ![SPF domain](docs/screenshots/domain-detail.png) |
 | **Delayed mail** | **SPF domains** |
 | ![Delayed mail](docs/screenshots/pending.png) | ![SPF domains](docs/screenshots/domains.png) |
@@ -35,6 +54,8 @@ The open-source edition of iRedAdmin has no greylisting settings, so greylisting
 - Nginx web server (the iRedMail default)
 - AlmaLinux 9 (other RHEL 9 compatible distributions such as Rocky Linux 9 should work, but are untested)
 - PHP-FPM with `pdo_mysql`, as installed by iRedMail
+- Python 3 with `python3-PyMySQL`, as installed by iRedMail
+- Mail logs in `/var/log/maillog`, `/var/log/dovecot/lda.log` and `/var/log/iredapd/iredapd.log` (the iRedMail defaults)
 - Root access with a working `/root/.my.cnf`, which iRedMail creates during installation
 - `curl` and `openssl` (part of the base system), and outgoing HTTPS for online updates
 
@@ -45,7 +66,7 @@ Developed against iRedMail 1.8.11 (iRedAPD 6.4, iRedAdmin 2.8.1, MariaDB 10.5, P
 Download the package from [`release/`](release/) on the mail server and run the installer as root:
 
 ```bash
-VERSION=1.1.2
+VERSION=1.2.0
 curl -fLO https://raw.githubusercontent.com/falco81/iRedMailu-greylist-ui/main/release/iRedMailu-greylist-ui-$VERSION.tar.gz
 tar xzf iRedMailu-greylist-ui-$VERSION.tar.gz
 cd iRedMailu-greylist-ui-$VERSION
@@ -76,7 +97,9 @@ The installer never checks the release signature. See [Updating](#updating) for 
 | --- | --- |
 | Database user | Creates `greylistui@localhost` with a random password and only the privileges listed under [Security](#security). |
 | Configuration | Writes `/etc/greylist-ui/config.php`, readable by root and the php-fpm group only. |
-| Application | Copies `index.php` to `/opt/www/greylist/`. |
+| Mail history | Creates the database `greylistui` and its user `greylistuilog@localhost`, whose random password is in `/etc/greylist-ui/maillog.cnf`, readable by root only. |
+| Mail log service | Installs `/usr/local/sbin/greylist-ui-maillog` and starts `greylist-ui-maillog.service`. |
+| Application | Copies `index.php` and `mail.php` to `/opt/www/greylist/`. |
 | Web state | Creates `/var/lib/greylist-ui/`, owned by the php-fpm user, for login throttling and update requests. |
 | Updater | Installs `/usr/local/sbin/greylist-ui-update`, the units `greylist-ui-update.path` and `greylist-ui-update.service`, the public release key `/etc/greylist-ui/release.pub`, and creates `/var/lib/greylist-ui-update/`. |
 | Allowed networks | Writes `/etc/nginx/greylist-allow.conf`. |
@@ -156,6 +179,15 @@ sudo nginx -t && sudo systemctl reload nginx
 
 Every other address gets `403 Forbidden`.
 
+## How the mail log works
+
+The service `greylist-ui-maillog` runs as root, because only root can read the mail logs and manage the queue. It follows the logs, joins the lines that belong to one message and stores them in the `greylistui` database. The web interface can only read that database.
+
+- **Queue operations:** the web interface adds a request to the table `queue_action`, and the service runs `postsuper` or `postqueue`. Only the fixed operations of the queue page are possible, and only with IDs of messages that are in the queue.
+- **Time range:** history starts with the oldest log that is on the server when the service starts for the first time.
+- **Virus check:** the mail log only contains the final result of Amavis, not the name of the scanner.
+- **Privacy:** the history contains addresses, subjects and IP addresses of all users, for as long as you set in the settings. It does not contain the content of messages.
+
 ## Security
 
 - **Network restriction:** Nginx allows only the networks in `greylist-allow.conf`.
@@ -164,6 +196,7 @@ Every other address gets `403 Forbidden`.
 - **Sessions:** a signed cookie (HMAC-SHA256), valid for 8 hours. The signature includes the stored password hash, so a password change in iRedAdmin signs the user out. Cookies are `Secure`, `HttpOnly` and `SameSite`.
 - **Brute force:** 5 failed sign-ins from one IP lock it out for 15 minutes. Successful and failed sign-ins are logged with the prefix `greylist-ui:` to the PHP-FPM log in `/var/log/php-fpm/`.
 - **Updates:** see [How online updates are protected](#how-online-updates-are-protected).
+- **Mail log and queue:** see [How the mail log works](#how-the-mail-log-works).
 - **CSRF:** every form carries an HMAC token, and cross-site requests are rejected using `Sec-Fetch-Site`.
 - **Headers:** strict Content Security Policy, `X-Frame-Options: DENY`, `no-store` caching.
 
@@ -182,8 +215,11 @@ The `greylistui` database user can only touch what the UI needs:
 | `vmail.admin` | SELECT on `username`, `password`, `active` |
 | `vmail.mailbox` | SELECT on `username`, `password`, `active`, `isglobaladmin` |
 | `vmail.domain_admins` | SELECT on `username`, `domain`, `active` |
+| `greylistui.*` (mail history) | SELECT |
+| `greylistui.queue_action` | INSERT on `ts`, `user`, `action`, `ids` |
+| `greylistui.setting` | INSERT, UPDATE |
 
-It cannot read mail, change accounts or read any other column of the `vmail` database.
+It cannot read the content of messages, change accounts or read any other column of the `vmail` database.
 
 ## How it works with iRedAPD
 
@@ -203,7 +239,7 @@ The UI writes to the same tables that `greylisting_admin.py` uses, and iRedAPD r
 sudo bash uninstall.sh
 ```
 
-This removes the application, its configuration, the Nginx include, the allow list and the database user. Your greylisting settings in the `iredapd` database are kept.
+This removes the application, its configuration, the Nginx include, the allow list, the database users and the mail history. Your greylisting settings in the `iredapd` database are kept.
 
 ## Troubleshooting
 
@@ -218,6 +254,7 @@ This removes the application, its configuration, the Nginx include, the allow li
 | An update fails | The log is in the settings, in `/var/lib/greylist-ui-update/update.log` and in `journalctl -u greylist-ui-update`. |
 | "The signature is not valid" | The files are damaged, or the release keys were replaced. In the second case upgrade once with `bash install.sh --upgrade`. |
 | The UI disappeared after an iRedMail upgrade | Run `install.sh` again. |
+| The mail log is empty or old | `systemctl status greylist-ui-maillog` and `journalctl -u greylist-ui-maillog`. |
 | An SPF domain shows **0 addresses** | Click it. The panel says whether it is covered by another domain, waiting for the cron job, or has nothing to resolve. |
 | SPF details are empty for every domain | PHP cannot resolve DNS. Check `/etc/resolv.conf` on the server. |
 
@@ -225,12 +262,14 @@ This removes the application, its configuration, the Nginx include, the allow li
 
 | File | Purpose |
 | --- | --- |
-| `index.php` | The whole web application: one PHP file, no dependencies. |
+| `index.php` | The web application, no dependencies. |
+| `mail.php` | Its mail log, queue and server log pages. |
+| `greylist-ui-maillog` | Service that reads the mail logs and runs the queue operations. |
 | `greylist.tmpl` | Nginx location block. |
 | `install.sh` | Installer and offline upgrade. |
 | `uninstall.sh` | Removal script. |
 | `greylist-ui-update` | Online updater, run by systemd or from the command line. |
-| `systemd/` | Units that start the updater when the web interface asks for it. |
+| `systemd/` | Units of the updater and of the mail log service. |
 | `release.pub` | Public release key. |
 | `release/` | Signed packages and `index.json`, the list of versions. |
 | `tools/build-release.sh` | Builds and signs a release. |

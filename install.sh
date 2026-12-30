@@ -11,7 +11,8 @@ CONF=/etc/greylist-ui/config.php
 SITE=/etc/nginx/sites-available/00-default-ssl.conf
 STATE=/var/lib/greylist-ui
 OUT=/var/lib/greylist-ui-update
-FILES="index.php greylist.tmpl greylist-ui-update release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service"
+LOGCONF=/etc/greylist-ui/maillog.cnf
+FILES="index.php mail.php greylist.tmpl greylist-ui-update greylist-ui-maillog release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service systemd/greylist-ui-maillog.service"
 MODE=install
 
 usage() {
@@ -57,7 +58,8 @@ fi
 command -v curl >/dev/null || die "missing curl"
 mysql -e 'SELECT 1 FROM iredapd.greylisting LIMIT 1' >/dev/null || die "cannot access the iredapd database (check /root/.my.cnf)"
 php -m | grep -i pdo_mysql >/dev/null || die "PHP is missing the pdo_mysql extension"
-php -l "$TU/index.php" >/dev/null || die "index.php is damaged"
+for f in index.php mail.php; do php -l "$TU/$f" >/dev/null || die "$f is damaged"; done
+python3 -c 'import pymysql' || die "Python is missing the pymysql module (package python3-PyMySQL)"
 openssl pkey -pubin -in "$TU/release.pub" -noout || die "release.pub is damaged"
 
 PHPUSER=$(awk -F' *= *' '/^user *=/{print $2; exit}' /etc/php-fpm.d/www.conf)
@@ -81,6 +83,7 @@ finish() {
             if [ -e "$SAVED/$i" ]; then cp -a --remove-destination "$SAVED/$i" "${CHANGED[$i]}"; else rm -f "${CHANGED[$i]}"; fi
         done
         systemctl daemon-reload || true
+        if [ -f /etc/systemd/system/greylist-ui-maillog.service ]; then systemctl restart greylist-ui-maillog.service || true; fi
         if nginx -t 2>/dev/null; then systemctl reload nginx || true; fi
     fi
     rm -rf "$SAVED"
@@ -132,7 +135,35 @@ GRANT SELECT, UPDATE, DELETE ON iredapd.greylisting_tracking TO 'greylistui'@'lo
 GRANT SELECT (username, password, active) ON vmail.admin TO 'greylistui'@'localhost';
 GRANT SELECT (username, password, active, isglobaladmin) ON vmail.mailbox TO 'greylistui'@'localhost';
 GRANT SELECT (username, domain, active) ON vmail.domain_admins TO 'greylistui'@'localhost';
+CREATE DATABASE IF NOT EXISTS greylistui CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+GRANT SELECT ON greylistui.* TO 'greylistui'@'localhost';
 FLUSH PRIVILEGES;
+SQL
+# The mail log indexer has its own database user. Its password is readable by root only.
+if [ ! -f "$LOGCONF" ]; then
+    PASS=$(openssl rand -hex 24)
+    mysql <<SQL
+CREATE USER IF NOT EXISTS 'greylistuilog'@'localhost' IDENTIFIED BY '$PASS';
+ALTER USER 'greylistuilog'@'localhost' IDENTIFIED BY '$PASS';
+SQL
+    (umask 077; cat > "$LOGCONF" <<CNF
+[client]
+host = localhost
+socket = $(mysql -N -B -e 'SELECT @@socket')
+user = greylistuilog
+password = $PASS
+CNF
+    )
+fi
+mysql <<'SQL'
+GRANT ALL PRIVILEGES ON greylistui.* TO 'greylistuilog'@'localhost';
+CREATE TABLE IF NOT EXISTS greylistui.queue_action (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, ts INT UNSIGNED NOT NULL, user VARCHAR(320) NOT NULL, action VARCHAR(12) NOT NULL,
+  ids MEDIUMTEXT NOT NULL, state ENUM('new','running','done','error') NOT NULL DEFAULT 'new', affected INT NOT NULL DEFAULT 0, result MEDIUMTEXT NULL, KEY state (state)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+CREATE TABLE IF NOT EXISTS greylistui.setting (name VARCHAR(40) NOT NULL PRIMARY KEY, value VARCHAR(255) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+GRANT INSERT (ts, user, action, ids) ON greylistui.queue_action TO 'greylistui'@'localhost';
+GRANT INSERT, UPDATE ON greylistui.setting TO 'greylistui'@'localhost';
 SQL
 chown root:"$PHPGROUP" /etc/greylist-ui "$CONF"
 chmod 0750 /etc/greylist-ui
@@ -150,6 +181,9 @@ put 0644 release.pub /etc/greylist-ui/release.pub
 put 0755 greylist-ui-update /usr/local/sbin/greylist-ui-update
 put 0644 systemd/greylist-ui-update.path /etc/systemd/system/greylist-ui-update.path
 put 0644 systemd/greylist-ui-update.service /etc/systemd/system/greylist-ui-update.service
+put 0755 greylist-ui-maillog /usr/local/sbin/greylist-ui-maillog
+put 0644 systemd/greylist-ui-maillog.service /etc/systemd/system/greylist-ui-maillog.service
+put 0644 mail.php "$WEB/mail.php"
 put 0644 index.php "$WEB/index.php"
 
 # 4. allowed networks
@@ -169,10 +203,10 @@ fi
 nginx -t || die "nginx -t failed"
 systemctl reload nginx
 
-# 6. updater service (starts only when the web asks for it)
+# 6. services: the updater starts only when the web asks for it, the mail log indexer runs all the time
 systemctl daemon-reload
-systemctl enable greylist-ui-update.path
-systemctl restart greylist-ui-update.path
+systemctl enable greylist-ui-update.path greylist-ui-maillog.service
+systemctl restart greylist-ui-update.path greylist-ui-maillog.service
 
 echo
 echo "DONE: version $NEW, https://$(hostname -f 2>/dev/null || hostname)/greylist/"
