@@ -1,0 +1,193 @@
+#!/bin/bash
+# Online updates for iRedMailu-greylist-ui. Runs as root.
+#
+# The web interface runs as the unprivileged php-fpm user and cannot change the application.
+# It only leaves a request in /var/lib/greylist-ui; systemd then starts this script, which
+# downloads the release, verifies its signature with /etc/greylist-ui/release.pub (writable by
+# root only) and runs the installer from the verified package.
+set -uo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+NAME=iRedMailu-greylist-ui
+DEFAULT_URL=https://raw.githubusercontent.com/falco81/iRedMailu-greylist-ui/main/release
+APP=/opt/www/greylist/index.php
+PUBKEY=/etc/greylist-ui/release.pub
+STATE=/var/lib/greylist-ui            # owned by the php-fpm user: never trust its content
+OUT=/var/lib/greylist-ui-update       # owned by root, readable by the php-fpm group
+LOCK=/run/greylist-ui-update.lock
+VERSION_RE='^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$'
+
+ACTION=check TARGET="" URL="" WORK=""
+
+usage() {
+    cat <<USAGE
+$NAME online updater
+
+Usage:
+  greylist-ui-update --check              list the available versions
+  greylist-ui-update --update [VERSION]   install VERSION, or the newest version
+  greylist-ui-update --help               show this help
+
+Options:
+  --url URL    use this update location instead of the one saved in the web settings
+
+Every downloaded file must be signed with the release key in $PUBKEY.
+For an offline upgrade (no signature check) run "bash install.sh --upgrade" from an unpacked package.
+USAGE
+}
+
+say() { echo "$(date '+%F %T') $*"; }
+
+installed_version() {
+    local v
+    v=$(sed -n "s/^const APP_VERSION = '\([0-9.]*\)';.*/\1/p" "${1:-$APP}" 2>/dev/null | head -n1)
+    echo "${v:-0.0.0}"
+}
+
+# newer A B: true when A is a higher version than B
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
+
+# status STATE [ERROR]: all values are fixed words or validated versions, so no JSON escaping is needed
+status() {
+    printf '{"state":"%s","action":"%s","version":"%s","error":"%s","time":%s}\n' \
+        "$1" "$ACTION" "$TARGET" "${2:-}" "$(date +%s)" > "$OUT/.status.tmp"
+    chmod 0644 "$OUT/.status.tmp"
+    mv -f "$OUT/.status.tmp" "$OUT/status.json"
+}
+
+fail() { # CODE MESSAGE
+    say "ERROR: $2"
+    status error "$1"
+    exit 1
+}
+
+# Everything in $STATE is read and removed as its owner, so links placed there cannot reach root's files.
+as_web() { timeout 10 runuser -u "$(stat -c %U "$STATE")" -- "$@"; }
+read_state() { as_web head -c 2048 -- "$STATE/$1" 2>/dev/null | tr -d '\0' | head -n1; }
+
+fetch() { # FILE MAX_BYTES
+    say "Downloading $URL/$1"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+         --connect-timeout 15 --max-time 300 --retry 2 --max-filesize "$2" \
+         --user-agent "$NAME-updater" --output "$WORK/$1" -- "$URL/$1" \
+        || fail network "cannot download $URL/$1"
+}
+
+verify() { # FILE (checks FILE against FILE.sig)
+    openssl dgst -sha256 -verify "$PUBKEY" -signature "$1.sig" "$1" >/dev/null 2>&1
+}
+
+fetch_index() {
+    fetch index.json 2000000
+    fetch index.json.sig 10000
+    verify "$WORK/index.json" || fail signature "the signature of index.json is NOT valid"
+    say "Signature of index.json is valid"
+    install -m 0644 "$WORK/index.json" "$OUT/.index.tmp" && mv -f "$OUT/.index.tmp" "$OUT/index.json"
+}
+
+# The index is signed and written by tools/build-release.sh with one "version" per line.
+index_versions() { sed -n 's/^ *"version": "\([0-9.]*\)",$/\1/p' "$WORK/index.json" | grep -E "$VERSION_RE" | sort -Vr; }
+
+do_check() {
+    status checking
+    fetch_index
+    status idle
+}
+
+do_update() {
+    local cur pkg dir got
+    cur=$(installed_version)
+    status checking
+    fetch_index
+    [ -n "$TARGET" ] || TARGET=$(index_versions | head -n1)
+    [[ "$TARGET" =~ $VERSION_RE ]] || fail notfound "no version to install"
+    index_versions | grep -qxF "$TARGET" || fail notfound "version $TARGET is not in the release index"
+    newer "$TARGET" "$cur" || fail notnewer "version $TARGET is not newer than the installed version $cur"
+
+    status downloading
+    pkg="$NAME-$TARGET.tar.gz"
+    fetch "$pkg" 50000000
+    fetch "$pkg.sig" 10000
+
+    status verifying
+    verify "$WORK/$pkg" || fail signature "the signature of $pkg is NOT valid"
+    say "Signature of $pkg is valid"
+    dir="$WORK/pkg/$NAME-$TARGET"
+    mkdir "$WORK/pkg"
+    tar -xzf "$WORK/$pkg" -C "$WORK/pkg" --no-same-owner --warning=no-timestamp || fail package "cannot unpack $pkg"
+    [ -f "$dir/SHA256SUMS" ] && verify "$dir/SHA256SUMS" || fail signature "the signature of SHA256SUMS in the package is NOT valid"
+    (cd "$dir" && sha256sum --check --strict --quiet SHA256SUMS) || fail signature "a file in the package does not match SHA256SUMS"
+    [ "$(cd "$dir" && find . ! -type d ! -path ./SHA256SUMS ! -path ./SHA256SUMS.sig | sed 's#^\./##' | sort)" = \
+      "$(sed 's/^[0-9a-f]*  //' "$dir/SHA256SUMS" | sort)" ] || fail signature "the package contains files that are not listed in SHA256SUMS"
+    got=$(installed_version "$dir/index.php")
+    [ "$got" = "$TARGET" ] || fail package "the package contains version $got instead of $TARGET"
+    say "All files in the package are signed and unchanged"
+
+    status installing
+    say "Upgrading $cur -> $TARGET"
+    env -u ALLOW bash "$dir/install.sh" --upgrade || fail install "the installer failed, the previous version was restored"
+    say "Version $TARGET is installed"
+    status "done"
+}
+
+process_request() {
+    local req
+    req=$(read_state update-request)
+    TARGET=""
+    case "$req" in
+        check) ACTION=check ;;
+        "update "*) ACTION=update; TARGET=${req#update } ;;
+        *) ACTION=none ;;
+    esac
+    if [ -n "$TARGET" ] && ! [[ "$TARGET" =~ $VERSION_RE ]]; then ACTION=none TARGET=""; fi
+    # Publish the new state before the request disappears, so the web never sees a gap.
+    [ "$ACTION" = none ] || status checking
+    as_web rm -rf -- "$STATE/update-request"
+    if [ "$ACTION" = none ]; then say "Ignoring an invalid request"; exit 0; fi
+}
+
+main() {
+    local web=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --check) ACTION=check ;;
+            --update) ACTION=update; if [ $# -gt 1 ] && [[ "$2" != --* ]]; then TARGET=$2; shift; fi ;;
+            --process-request) web=1 ;;
+            --url) [ $# -gt 1 ] || { usage >&2; exit 2; }; URL=$2; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+        esac
+        shift
+    done
+    [ "$(id -u)" = 0 ] || { echo "ERROR: run as root" >&2; exit 1; }
+    [ -z "$TARGET" ] || [[ "$TARGET" =~ $VERSION_RE ]] || { echo "ERROR: invalid version, expected for example 1.2.3" >&2; exit 2; }
+    [ -d "$STATE" ] && [ -d "$OUT" ] || { echo "ERROR: $NAME is not installed" >&2; exit 1; }
+
+    exec 9> "$LOCK"
+    flock -w 600 9 || { echo "ERROR: another update is running" >&2; exit 1; }
+    [ $web = 0 ] || process_request
+    exec > >(tee "$OUT/update.log") 2>&1
+
+    WORK=$(mktemp -d) || exit 1
+    trap 'rm -rf "$WORK"' EXIT
+    [ -s "$PUBKEY" ] || fail signature "missing $PUBKEY"
+    [ -n "$URL" ] || URL=$(read_state update-url)
+    URL=${URL:-$DEFAULT_URL}
+    URL=${URL%/}
+    [[ "$URL" =~ ^https://[A-Za-z0-9._:~/%+@-]+$ ]] || fail url "the update location must be an https:// address"
+
+    if [ "$ACTION" = update ]; then
+        do_update
+    else
+        do_check
+        local cur v
+        cur=$(installed_version)
+        say "Installed version: $cur"
+        for v in $(index_versions); do
+            if newer "$v" "$cur"; then echo "  $v  (new)"; else echo "  $v"; fi
+        done
+    fi
+}
+
+main "$@"; exit

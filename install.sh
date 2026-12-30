@@ -1,30 +1,102 @@
 #!/bin/bash
-# Installs or updates iRedAPD Greylisting UI on iRedMail 1.8 (RHEL/AlmaLinux/Rocky 9, Nginx, MariaDB).
-# Run as root from the directory that contains index.php and greylist.tmpl.
-#
-#   bash install.sh                                   install or update
-#   ALLOW="192.168.1.0/24 2001:db8:1::/64" bash install.sh   set the networks allowed to open the UI
-#
-# Without ALLOW, an existing allow list is kept; a new install allows the private IPv4 ranges only.
-#
+# Installs or upgrades iRedMailu-greylist-ui on iRedMail 1.8 (RHEL/AlmaLinux/Rocky 9, Nginx, MariaDB).
+# Run "bash install.sh --help" for the options.
 set -euo pipefail
 umask 022
 TU=$(cd "$(dirname "$0")" && pwd)
+export HOME=${HOME:-/root}
 ALLOW_DEFAULT="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
 WEB=/opt/www/greylist
 CONF=/etc/greylist-ui/config.php
 SITE=/etc/nginx/sites-available/00-default-ssl.conf
+STATE=/var/lib/greylist-ui
+OUT=/var/lib/greylist-ui-update
+FILES="index.php greylist.tmpl greylist-ui-update release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service"
+MODE=install
+
+usage() {
+    cat <<USAGE
+iRedMailu-greylist-ui installer, version $(version_of "$TU/index.php")
+
+Usage:
+  bash install.sh              install (safe to run again, for example after an iRedMail upgrade)
+  bash install.sh --upgrade    offline upgrade of an existing installation to this package
+  bash install.sh --help       show this help
+
+Environment:
+  ALLOW="192.168.1.0/24 2001:db8:1::/64"
+      Networks allowed to open the UI. Without it the current list is kept; a new installation
+      allows the private IPv4 ranges only.
+
+The installer does not check the release signature and it installs the release key from this
+package, so it also works after the release keys were replaced. Online updates from the web
+interface or from "greylist-ui-update" always require a valid signature.
+USAGE
+}
 die() { echo "ERROR: $*" >&2; exit 1; }
+version_of() {
+    local v=""
+    [ ! -f "$1" ] || v=$(sed -n "s/^const APP_VERSION = '\([0-9.]*\)';.*/\1/p" "$1" | head -n1)
+    echo "${v:-unknown}"
+}
+
+for a in "$@"; do
+    case "$a" in
+        --upgrade) MODE=upgrade ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $a" >&2; usage >&2; exit 2 ;;
+    esac
+done
 
 [ "$(id -u)" = 0 ] || die "run as root"
-for f in index.php greylist.tmpl; do [ -f "$TU/$f" ] || die "missing $f"; done
+for f in $FILES; do [ -f "$TU/$f" ] || die "missing $f"; done
+if [ "$MODE" = upgrade ] && { [ ! -f "$CONF" ] || [ ! -f "$WEB/index.php" ]; }; then
+    die "no existing installation found, run install.sh without --upgrade"
+fi
 [ -f "$SITE" ] || die "missing $SITE - is this iRedMail with Nginx?"
+command -v curl >/dev/null || die "missing curl"
 mysql -e 'SELECT 1 FROM iredapd.greylisting LIMIT 1' >/dev/null || die "cannot access the iredapd database (check /root/.my.cnf)"
-php -m | grep -qi pdo_mysql || die "PHP is missing the pdo_mysql extension"
+php -m | grep -i pdo_mysql >/dev/null || die "PHP is missing the pdo_mysql extension"
+php -l "$TU/index.php" >/dev/null || die "index.php is damaged"
+openssl pkey -pubin -in "$TU/release.pub" -noout || die "release.pub is damaged"
 
 PHPUSER=$(awk -F' *= *' '/^user *=/{print $2; exit}' /etc/php-fpm.d/www.conf)
 [ -n "$PHPUSER" ] && id "$PHPUSER" >/dev/null || die "cannot detect the php-fpm user from /etc/php-fpm.d/www.conf"
+PHPGROUP=$(id -gn "$PHPUSER")
 echo "php-fpm runs as: $PHPUSER"
+OLD=none
+[ ! -f "$WEB/index.php" ] || OLD=$(version_of "$WEB/index.php")
+NEW=$(version_of "$TU/index.php")
+echo "Installed version: $OLD, this package: $NEW"
+
+# Every replaced file is saved first; if any later step fails, all of them are put back.
+SAVED=$(mktemp -d)
+CHANGED=()
+finish() {
+    local rc=$? i
+    trap - EXIT
+    if [ $rc -ne 0 ] && [ ${#CHANGED[@]} -gt 0 ]; then
+        echo "Installation failed, restoring the previous files" >&2
+        for i in "${!CHANGED[@]}"; do
+            if [ -e "$SAVED/$i" ]; then cp -a --remove-destination "$SAVED/$i" "${CHANGED[$i]}"; else rm -f "${CHANGED[$i]}"; fi
+        done
+        systemctl daemon-reload || true
+        if nginx -t 2>/dev/null; then systemctl reload nginx || true; fi
+    fi
+    rm -rf "$SAVED"
+    exit $rc
+}
+trap finish EXIT
+save() {
+    local i
+    for i in "${CHANGED[@]}"; do [ "$i" != "$1" ] || return 0; done
+    [ ! -e "$1" ] || cp -a "$1" "$SAVED/${#CHANGED[@]}"
+    CHANGED+=("$1")
+}
+put() { # MODE SOURCE TARGET
+    save "$3"
+    install -o root -g root -m "$1" "$TU/$2" "$3"
+}
 
 # 1. database user with the minimum privileges
 mkdir -p /etc/greylist-ui
@@ -34,7 +106,7 @@ if [ ! -f "$CONF" ]; then
 CREATE USER IF NOT EXISTS 'greylistui'@'localhost' IDENTIFIED BY '$PASS';
 ALTER USER 'greylistui'@'localhost' IDENTIFIED BY '$PASS';
 SQL
-    cat > "$CONF" <<PHPC
+    (umask 077; cat > "$CONF" <<PHPC
 <?php
 return [
     'db_host' => 'localhost',
@@ -43,57 +115,65 @@ return [
     'db_pass' => '$PASS',
     'secret'  => '$(openssl rand -hex 32)',
     'vmail_db'  => 'vmail',
-    'state_dir' => '/var/lib/greylist-ui',
+    'state_dir' => '$STATE',
 ];
 PHPC
+    )
 fi
 grep -q "'secret'" "$CONF" || sed -i "s|^];|    'secret'  => '$(openssl rand -hex 32)',\n];|" "$CONF"
-grep -q "'vmail_db'" "$CONF" || sed -i "s|^];|    'vmail_db'  => 'vmail',\n    'state_dir' => '/var/lib/greylist-ui',\n];|" "$CONF"
+grep -q "'vmail_db'" "$CONF" || sed -i "s|^];|    'vmail_db'  => 'vmail',\n    'state_dir' => '$STATE',\n];|" "$CONF"
 mysql <<'SQL'
 GRANT SELECT, INSERT, UPDATE, DELETE ON iredapd.greylisting TO 'greylistui'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON iredapd.greylisting_whitelists TO 'greylistui'@'localhost';
 GRANT SELECT, INSERT, DELETE ON iredapd.greylisting_whitelist_domains TO 'greylistui'@'localhost';
-GRANT SELECT, DELETE ON iredapd.greylisting_whitelist_domain_spf TO 'greylistui'@'localhost';
+GRANT SELECT, INSERT, DELETE ON iredapd.greylisting_whitelist_domain_spf TO 'greylistui'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON iredapd.wblist_rdns TO 'greylistui'@'localhost';
-GRANT SELECT, UPDATE ON iredapd.greylisting_tracking TO 'greylistui'@'localhost';
+GRANT SELECT, UPDATE, DELETE ON iredapd.greylisting_tracking TO 'greylistui'@'localhost';
 GRANT SELECT (username, password, active) ON vmail.admin TO 'greylistui'@'localhost';
 GRANT SELECT (username, password, active, isglobaladmin) ON vmail.mailbox TO 'greylistui'@'localhost';
 GRANT SELECT (username, domain, active) ON vmail.domain_admins TO 'greylistui'@'localhost';
 FLUSH PRIVILEGES;
 SQL
-chown root:"$PHPUSER" /etc/greylist-ui "$CONF"
+chown root:"$PHPGROUP" /etc/greylist-ui "$CONF"
 chmod 0750 /etc/greylist-ui
 chmod 0640 "$CONF"
 
-# 2. application
-install -d -o root -g root -m 0755 "$WEB"
-install -o root -g root -m 0644 "$TU/index.php" "$WEB/index.php"
-
-# 3. state directory for login throttling (sign-in uses iRedAdmin accounts)
-install -d -o "$PHPUSER" -g "$PHPUSER" -m 0700 /var/lib/greylist-ui
+# 2. directories: STATE is written by the web (login throttling, update requests),
+#    OUT is written by the root updater only
+install -d -o "$PHPUSER" -g "$PHPGROUP" -m 0700 "$STATE"
+install -d -o root -g "$PHPGROUP" -m 0750 "$OUT"
 rm -f /etc/nginx/greylist.users
+
+# 3. application and updater
+install -d -o root -g root -m 0755 "$WEB" /usr/local/sbin
+put 0644 release.pub /etc/greylist-ui/release.pub
+put 0755 greylist-ui-update /usr/local/sbin/greylist-ui-update
+put 0644 systemd/greylist-ui-update.path /etc/systemd/system/greylist-ui-update.path
+put 0644 systemd/greylist-ui-update.service /etc/systemd/system/greylist-ui-update.service
+put 0644 index.php "$WEB/index.php"
 
 # 4. allowed networks
 if [ -n "${ALLOW:-}" ] || [ ! -s /etc/nginx/greylist-allow.conf ]; then
-    : > /etc/nginx/greylist-allow.conf
-    for n in 127.0.0.1 ::1 ${ALLOW:-$ALLOW_DEFAULT}; do echo "allow $n;" >> /etc/nginx/greylist-allow.conf; done
+    save /etc/nginx/greylist-allow.conf
+    for n in 127.0.0.1 ::1 ${ALLOW:-$ALLOW_DEFAULT}; do echo "allow $n;"; done > /etc/nginx/greylist-allow.conf
 fi
 
 # 5. Nginx
-install -o root -g root -m 0644 "$TU/greylist.tmpl" /etc/nginx/templates/greylist.tmpl
-BACKUP=""
+put 0644 greylist.tmpl /etc/nginx/templates/greylist.tmpl
 if ! grep -q 'templates/greylist.tmpl' "$SITE"; then
-    BACKUP="$SITE.before-greylist-ui"
-    cp -a "$SITE" "$BACKUP"
+    save "$SITE"
+    cp -a "$SITE" "$SITE.before-greylist-ui"
     sed -i '0,/^\s*include .*templates\/php-catchall.tmpl;/s##    include /etc/nginx/templates/greylist.tmpl;\n&#' "$SITE"
-    grep -q 'templates/greylist.tmpl' "$SITE" || { cp -a "$BACKUP" "$SITE"; die "no php-catchall.tmpl include found in $SITE"; }
+    grep -q 'templates/greylist.tmpl' "$SITE" || die "no php-catchall.tmpl include found in $SITE"
 fi
-if ! nginx -t; then
-    [ -z "$BACKUP" ] || cp -a "$BACKUP" "$SITE"
-    die "nginx -t failed, the previous configuration was restored"
-fi
+nginx -t || die "nginx -t failed"
 systemctl reload nginx
 
+# 6. updater service (starts only when the web asks for it)
+systemctl daemon-reload
+systemctl enable greylist-ui-update.path
+systemctl restart greylist-ui-update.path
+
 echo
-echo "DONE: https://$(hostname -f)/greylist/"
+echo "DONE: version $NEW, https://$(hostname -f 2>/dev/null || hostname)/greylist/"
 echo "Allowed networks: $(tr '\n' ' ' < /etc/nginx/greylist-allow.conf)"

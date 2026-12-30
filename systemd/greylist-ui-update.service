@@ -1,0 +1,14 @@
+[Unit]
+Description=Signed updates for iRedMailu-greylist-ui
+Wants=network-online.target
+After=network-online.target
+# A burst of requests must never leave the path unit in the failed state.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/greylist-ui-update --process-request
+# mysql in install.sh reads /root/.my.cnf
+Environment=HOME=/root
+TimeoutStartSec=15min
+PrivateTmp=yes

@@ -1,0 +1,6 @@
+# The private release key must never be committed. Only release.pub is public.
+*.pem
+*.key
+*private*
+release-keys*
+*.zip
