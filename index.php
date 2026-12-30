@@ -7,7 +7,7 @@
 declare(strict_types=1);
 
 // Read by install.sh, greylist-ui-update and tools/build-release.sh; keep it on one line.
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 
 // Show times in the server's own time zone (php.ini often says UTC).
 if (true) {
@@ -1079,7 +1079,7 @@ function render_settings(): string {
         }
         $o .= '</ul>';
     }
-    $o .= '<p class="foot-note">' . h(t('u.signed')) . '</p></div></div>';
+    $o .= '<p class="foot-note">' . h(t('u.signed')) . '<br><a class="dlink" href="https://github.com/falco81/iRedMailu-greylist-ui" target="_blank" rel="noopener noreferrer">iRedMailu-greylist-ui</a></p></div></div>';
     $url = update_url();
     return $o . '<div class="card"><div class="card-h"><h2>' . h(t('u.url')) . '</h2></div>'
         . form_open('settings', 'upd_url', 'class="add"') . '<div class="f"><label for="uurl">URL</label><input id="uurl" name="url" type="url" required maxlength="500" pattern="https://.+" value="' . h($url) . '"></div>'

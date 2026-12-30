@@ -2,6 +2,10 @@
 
 Every change of the application gets a new version. The notes below are shown in the web interface when an update is offered.
 
+## 1.1.1 - 2026-12-30
+
+- The settings page shows the project name with a link to GitHub.
+
 ## 1.1.0 - 2026-12-30
 
 - The project is now called iRedMailu-greylist-ui.
