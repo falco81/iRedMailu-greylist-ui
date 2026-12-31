@@ -15,6 +15,7 @@ The open-source edition of iRedAdmin has no greylisting settings, no mail log an
 - **Spam diagnostics:** the score against the limits of your server, and every SpamAssassin rule that matched, with its points and a description.
 - **Virus check:** the result, the name of the virus or the banned attachment, and the quarantine ID.
 - **Queue:** all waiting messages with the reason of the delay. Send now, hold, release, requeue or delete one message, the selected ones, or send or delete all. The headers of a queued message can be shown. Every operation is recorded with the user who asked for it.
+- **Queue history:** every message that already left the queue, with its result, time in the queue and number of attempts. Clear one message, the selected ones or the whole history. The messages stay in the mail log.
 - **Server log:** the raw lines of Postfix, Amavis, ClamAV, Dovecot delivery and iRedAPD, searchable and live. A line links to its message.
 - **History:** messages stay in the history for as long as you choose in the settings (1 year by default). The logs that are still on the server are imported on the first start.
 
@@ -66,7 +67,7 @@ Developed against iRedMail 1.8.11 (iRedAPD 6.4, iRedAdmin 2.8.1, MariaDB 10.5, P
 Download the package from [`release/`](release/) on the mail server and run the installer as root:
 
 ```bash
-VERSION=1.2.0
+VERSION=1.2.1
 curl -fLO https://raw.githubusercontent.com/falco81/iRedMailu-greylist-ui/main/release/iRedMailu-greylist-ui-$VERSION.tar.gz
 tar xzf iRedMailu-greylist-ui-$VERSION.tar.gz
 cd iRedMailu-greylist-ui-$VERSION
@@ -217,6 +218,7 @@ The `greylistui` database user can only touch what the UI needs:
 | `vmail.domain_admins` | SELECT on `username`, `domain`, `active` |
 | `greylistui.*` (mail history) | SELECT |
 | `greylistui.queue_action` | INSERT on `ts`, `user`, `action`, `ids` |
+| `greylistui.queue_cleared` | INSERT |
 | `greylistui.setting` | INSERT, UPDATE |
 
 It cannot read the content of messages, change accounts or read any other column of the `vmail` database.

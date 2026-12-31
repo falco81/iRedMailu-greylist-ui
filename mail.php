@@ -3,8 +3,9 @@
  * iRedMailu-greylist-ui: mail log, queue and server log pages. Included by index.php.
  * The data comes from the "greylistui" database, which greylist-ui-maillog fills. The web can only read it
  * and add requests to queue_action.
+ *
+ * No strict_types here: depending on its version, PHP returns numbers from the database as numbers or as text.
  */
-declare(strict_types=1);
 if (!defined('APP_VERSION')) exit;
 
 const LM = [
@@ -39,6 +40,9 @@ const LM = [
   'q.b.send' => 'Send now', 'q.b.hold' => 'Hold', 'q.b.release' => 'Release', 'q.b.requeue' => 'Requeue', 'q.b.delete' => 'Delete', 'q.b.sendall' => 'Send all', 'q.b.deleteall' => 'Delete all', 'q.b.headers' => 'Show headers',
   'q.c.delete' => 'Delete the selected messages (%d) from the queue? They will not be delivered and this cannot be undone.', 'q.c.deleteall' => 'Delete ALL messages from the queue? They will not be delivered and this cannot be undone.', 'q.c.requeue' => 'Process the selected messages (%d) again from the start?', 'q.c.sendall' => 'Try to deliver all messages in the queue now, including those on hold?', 'q.c.title' => 'Queue',
   'q.r.send' => 'Delivery started. Messages: %d.', 'q.r.hold' => 'Messages put on hold: %d.', 'q.r.release' => 'Messages released: %d.', 'q.r.requeue' => 'Messages requeued: %d.', 'q.r.delete' => 'Messages deleted: %d.', 'q.r.none' => 'None of the messages is in the queue any more.', 'q.r.wait' => 'The request was sent, but the service did not answer yet.', 'q.r.error' => 'The operation failed: %s',
+  'q.now' => 'Waiting now', 'q.empty.f' => 'No waiting message matches the search.', 'q.search' => 'Search the queue and its history…',
+  'qh.title' => 'Queue history', 'qh.sub' => 'messages that already left the queue', 'qh.none' => 'The history is empty.', 'qh.time' => 'in the queue %s', 'qh.attempts' => 'attempts: %d', 'qh.clear' => 'Clear selected', 'qh.clearall' => 'Clear history', 'qh.clear1' => 'Remove from the history',
+  'qh.c.sel' => 'Remove the selected messages (%d) from the queue history? They stay in the Mail log.', 'qh.c.all' => 'Clear the whole queue history? The messages stay in the Mail log.', 'qh.done' => 'Removed from the queue history: %d.', 'pg.err' => 'The page could not be loaded', 'pg.err.sub' => 'The error is in the PHP-FPM log on the server (grep greylist-ui /var/log/php-fpm/*.log): %s',
   'q.actions' => 'Recent operations', 'q.a.user' => 'User', 'q.a.what' => 'Operation', 'q.a.n' => 'Messages', 'q.a.state' => 'Result', 'q.a.done' => 'done', 'q.a.error' => 'error', 'q.a.new' => 'waiting', 'q.a.running' => 'running', 'q.age' => 'Age', 'q.reason' => 'Reason', 'q.none.sel' => 'Nothing is selected.',
   'lg.all' => 'All programs', 'lg.lvl0' => 'All lines', 'lg.lvl1' => 'Warnings and errors', 'lg.lvl2' => 'Errors only', 'lg.search' => 'Text in the log…', 'lg.none' => 'No lines match the filters.', 'lg.open' => 'Open the message',
   'sv.off' => 'The mail log service is not running', 'sv.off.sub' => 'New messages are not shown and queue operations do not work. Check on the server: systemctl status greylist-ui-maillog', 'sv.backlog' => 'The history is being loaded', 'sv.backlog.sub' => 'The service is reading older logs. The numbers keep growing until it is done.', 'sv.nodb' => 'The mail history is not available', 'sv.nodb.sub' => 'Run install.sh again on the server.',
@@ -76,6 +80,9 @@ const LM = [
   'q.b.send' => 'Odeslat hned', 'q.b.hold' => 'Pozastavit', 'q.b.release' => 'Uvolnit', 'q.b.requeue' => 'Zařadit znovu', 'q.b.delete' => 'Smazat', 'q.b.sendall' => 'Odeslat vše', 'q.b.deleteall' => 'Smazat vše', 'q.b.headers' => 'Zobrazit hlavičky',
   'q.c.delete' => 'Smazat vybrané zprávy (%d) z fronty? Nedoručí se a nejde to vrátit.', 'q.c.deleteall' => 'Smazat z fronty VŠECHNY zprávy? Nedoručí se a nejde to vrátit.', 'q.c.requeue' => 'Zpracovat vybrané zprávy (%d) znovu od začátku?', 'q.c.sendall' => 'Zkusit teď doručit všechny zprávy ve frontě, i ty pozastavené?', 'q.c.title' => 'Fronta',
   'q.r.send' => 'Spuštěno doručování, zpráv: %d.', 'q.r.hold' => 'Pozastaveno zpráv: %d.', 'q.r.release' => 'Uvolněno zpráv: %d.', 'q.r.requeue' => 'Znovu zařazeno zpráv: %d.', 'q.r.delete' => 'Smazáno zpráv: %d.', 'q.r.none' => 'Žádná z těchto zpráv už ve frontě není.', 'q.r.wait' => 'Požadavek je odeslaný, ale služba zatím neodpověděla.', 'q.r.error' => 'Operace se nezdařila: %s',
+  'q.now' => 'Právě čeká', 'q.empty.f' => 'Hledání neodpovídá žádná čekající zpráva.', 'q.search' => 'Hledat ve frontě a její historii…',
+  'qh.title' => 'Historie fronty', 'qh.sub' => 'zprávy, které už frontu opustily', 'qh.none' => 'Historie je prázdná.', 'qh.time' => 've frontě %s', 'qh.attempts' => 'pokusů: %d', 'qh.clear' => 'Vymazat vybrané', 'qh.clearall' => 'Vymazat historii', 'qh.clear1' => 'Odebrat z historie',
+  'qh.c.sel' => 'Odebrat vybrané zprávy (%d) z historie fronty? V přehledu Pošta zůstanou.', 'qh.c.all' => 'Vymazat celou historii fronty? V přehledu Pošta zprávy zůstanou.', 'qh.done' => 'Odebráno z historie fronty: %d.', 'pg.err' => 'Stránku se nepodařilo načíst', 'pg.err.sub' => 'Chyba je v logu PHP-FPM na serveru (grep greylist-ui /var/log/php-fpm/*.log): %s',
   'q.actions' => 'Poslední operace', 'q.a.user' => 'Uživatel', 'q.a.what' => 'Operace', 'q.a.n' => 'Zpráv', 'q.a.state' => 'Výsledek', 'q.a.done' => 'hotovo', 'q.a.error' => 'chyba', 'q.a.new' => 'čeká', 'q.a.running' => 'probíhá', 'q.age' => 'Stáří', 'q.reason' => 'Důvod', 'q.none.sel' => 'Nic není vybráno.',
   'lg.all' => 'Všechny programy', 'lg.lvl0' => 'Všechny řádky', 'lg.lvl1' => 'Varování a chyby', 'lg.lvl2' => 'Jen chyby', 'lg.search' => 'Text v logu…', 'lg.none' => 'Filtrům neodpovídá žádný řádek.', 'lg.open' => 'Otevřít zprávu',
   'sv.off' => 'Služba pro logy pošty neběží', 'sv.off.sub' => 'Nové zprávy se nezobrazují a operace s frontou nefungují. Zkontrolujte na serveru: systemctl status greylist-ui-maillog', 'sv.backlog' => 'Načítá se historie', 'sv.backlog.sub' => 'Služba čte starší logy. Než skončí, čísla porostou.', 'sv.nodb' => 'Historie pošty není k dispozici', 'sv.nodb.sub' => 'Spusťte na serveru znovu install.sh.',
@@ -140,7 +147,7 @@ function mverdict(array $m): string {
     $c = in_array($m['verdict'], ['SPAM', 'INFECTED', 'BANNED'], true) ? 'off' : 'wait';
     return '<span class="tag ' . $c . '">' . h(isset(LM['en']['v.' . $m['verdict']]) ? t('v.' . $m['verdict']) : $m['verdict']) . '</span>';
 }
-function mscore_pill(?string $s): string {
+function mscore_pill(float|string|null $s): string {
     if ($s === null) return '';
     [$tag2, $kill] = mlimits();
     $c = (float)$s >= $kill ? 'off' : ((float)$s >= $tag2 ? 'wait' : 'ok');
@@ -383,7 +390,7 @@ function mail_drawer(): string {
     $o .= '</ol></section>';
 
     $pol = [];
-    foreach ($logs as $l) if ($l['prog'] === 'iredapd' && preg_match('/^\S*\[[^\]]+\]:? ((?!RCPT|END-OF).+)$/s', $l['msg'], $mm)) $pol[] = $mm[1];
+    foreach ($logs as $l) if ($l['prog'] === 'iredapd' && preg_match('/^(?:iredapd )?\[[^\]]+\]:? ((?!RCPT|END-OF).+)$/s', $l['msg'], $mm)) $pol[] = $mm[1];
     foreach (array_unique($pol) as $x) $o .= '<div class="infos"><span>' . h(t('md.policy')) . ': ' . h($x) . '</span></div>';
 
     if ($scans) {
@@ -443,15 +450,55 @@ function log_line(array $l, bool $full): string {
 
 /* ================= queue ================= */
 
+function queue_words(): array {
+    $q = is_string($_GET['q'] ?? null) ? mb_substr(trim($_GET['q']), 0, 200) : '';
+    return array_slice(preg_split('/\s+/', $q, -1, PREG_SPLIT_NO_EMPTY), 0, 6);
+}
+/* Messages that went through the queue and are not in it any more */
+const QH_WHERE = "m.qid <> '' AND m.id NOT IN (SELECT mail_id FROM greylistui.queue_cleared)
+    AND m.id NOT IN (SELECT i.mail_id FROM greylistui.queue w JOIN greylistui.mail_qid i ON i.qid = w.qid)";
+function queue_past(): string {
+    $w = QH_WHERE; $p = [];
+    foreach (queue_words() as $x) {
+        $w .= ' AND (m.sender LIKE ? OR m.rcpts LIKE ? OR m.subject LIKE ? OR m.reason LIKE ? OR m.id IN (SELECT mail_id FROM greylistui.mail_qid WHERE qid = ?))';
+        array_push($p, mlike($x), mlike($x), mlike($x), mlike($x), preg_match('/^[0-9A-Za-z]{6,20}$/D', $x) ? $x : '-');
+    }
+    $total = (int)mq("SELECT COUNT(*) FROM greylistui.mail m WHERE $w", $p)->fetchColumn();
+    $pages = max(1, (int)ceil($total / MPAGE)); $pg = max(1, min($pages, (int)($_GET['pg'] ?? 1)));
+    $rows = mq("SELECT m.*, (SELECT MAX(r.ts) FROM greylistui.mail_rcpt r WHERE r.mail_id = m.id) AS done, (SELECT MAX(r.delay) FROM greylistui.mail_rcpt r WHERE r.mail_id = m.id) AS delay,
+        (SELECT MAX(r.attempts) FROM greylistui.mail_rcpt r WHERE r.mail_id = m.id) AS attempts FROM greylistui.mail m WHERE $w ORDER BY m.ts DESC, m.id DESC LIMIT " . MPAGE . ' OFFSET ' . (($pg - 1) * MPAGE), $p)->fetchAll();
+    $o = '<div class="card qlist"><div class="card-h"><h2>' . h(t('qh.title')) . ' <span class="cnt">' . mnum($total) . '</span></h2><span>' . h(t('qh.sub')) . '</span></div>';
+    if (!$rows) return $o . '<div class="empty">' . mic('queue') . '<br>' . h(t('qh.none')) . '</div></div>';
+    $o .= '<div class="qbar"><label class="ck2"><input type="checkbox" data-all aria-label="' . h(t('q.selall')) . '"><span data-selected>' . h(t('q.selall')) . '</span></label><div class="qb"><button type="button" class="ghost danger" data-op="clear" data-sel disabled>' . ICON['trash'] . h(t('qh.clear')) . '</button></div>'
+        . '<div class="qb end"><button type="button" class="ghost danger" data-op="clear" data-ids="ALL">' . ICON['trash'] . h(t('qh.clearall')) . '</button></div></div>';
+    $day = '';
+    foreach ($rows as $m) {
+        $d = mday((int)$m['ts']);
+        if ($d !== $day) { $o .= '<div class="mday flow">' . h($d) . '</div>'; $day = $d; }
+        $rc = array_values(array_filter(explode(' ', $m['rcpts'])));
+        $o .= '<div class="qrow past" data-href="' . h(BASE . '?tab=queue&mid=' . $m['id']) . '"><input type="checkbox" value="' . (int)$m['id'] . '" aria-label="' . h($m['subject'] !== '' ? $m['subject'] : $m['qid']) . '"><div class="mmain"><b class="' . ($m['subject'] === '' ? 'nos' : '') . '">' . h($m['subject'] !== '' ? $m['subject'] : t('ml.nosubject')) . '</b>'
+            . '<span class="who2"><span>' . h($m['sender'] !== '' ? $m['sender'] : t('ml.bounce')) . '</span>' . ICON['chev'] . '<span>' . h($rc[0] ?? '?') . (count($rc) > 1 ? ' <span class="more">+' . (count($rc) - 1) . '</span>' : '') . '</span></span>'
+            . ($m['status'] !== 'sent' && $m['reason'] !== '' ? '<span class="qwhy">' . h($m['reason']) . '</span>' : '') . '</div>' . mbadge($m['status'])
+            . '<span class="qmeta"><b>' . date('H:i:s', (int)$m['ts']) . '</b><small>' . h(t('qh.time', mdur(max(0.001, (float)$m['delay'], (float)$m['done'] - (float)$m['ts'])))) . '</small>' . ($m['attempts'] > 1 ? '<small>' . h(t('qh.attempts', (int)$m['attempts'])) . '</small>' : '') . '</span>'
+            . '<span class="qi"><button type="button" class="icon-btn danger" data-op="clear" data-ids="[' . (int)$m['id'] . ']" title="' . h(t('qh.clear1')) . '" aria-label="' . h(t('qh.clear1')) . '">' . ICON['trash'] . '</button></span></div>';
+    }
+    $o .= '</div>';
+    if ($pages === 1) return $o;
+    $url = fn(int $n) => h(BASE . '?' . http_build_query(array_filter(['tab' => 'queue', 'q' => implode(' ', queue_words()), 'pg' => $n > 1 ? $n : ''], fn($v) => $v !== '')));
+    return $o . '<div class="pager"><span>' . h(t('ml.count', mnum($total))) . '</span><span class="pg">' . ($pg > 1 ? '<a class="ghost" data-nav href="' . $url($pg - 1) . '">' . h(t('ml.prev')) . '</a>' : '') . h(t('ml.page', $pg, $pages))
+        . ($pg < $pages ? '<a class="ghost" data-nav href="' . $url($pg + 1) . '">' . h(t('ml.next')) . '</a>' : '') . '</span></div>';
+}
 function queue_body(): string {
-    $rows = mq("SELECT q.*, m.subject, m.id AS mid FROM greylistui.queue q LEFT JOIN greylistui.mail_qid i ON i.qid = q.qid LEFT JOIN greylistui.mail m ON m.id = i.mail_id ORDER BY q.arrival DESC LIMIT 2000")->fetchAll();
+    $w = '1 = 1'; $p = [];
+    foreach (queue_words() as $x) { $w .= ' AND (q.qid = ? OR q.sender LIKE ? OR q.rcpts LIKE ? OR m.subject LIKE ?)'; array_push($p, $x, mlike($x), mlike($x), mlike($x)); }
+    $rows = mq("SELECT q.*, m.subject, m.id AS mid FROM greylistui.queue q LEFT JOIN greylistui.mail_qid i ON i.qid = q.qid LEFT JOIN greylistui.mail m ON m.id = i.mail_id WHERE $w ORDER BY q.arrival DESC LIMIT 2000", $p)->fetchAll();
     $n = mq('SELECT COUNT(*) AS n, IFNULL(SUM(state = \'active\'), 0) AS a, IFNULL(SUM(state = \'deferred\'), 0) AS d, IFNULL(SUM(state = \'hold\'), 0) AS h, IFNULL(SUM(size), 0) AS s, MIN(arrival) AS o FROM greylistui.queue')->fetch();
     $o = '<div class="tiles six">';
     foreach ([['q.total', mnum((int)$n['n'])], ['q.active', mnum((int)$n['a'])], ['q.deferred', mnum((int)$n['d'])], ['q.hold', mnum((int)$n['h'])], ['q.size', msize((int)$n['s'])], ['q.oldest', $n['o'] ? mdur(max(0, time() - (int)$n['o'])) : '–']] as $x)
         $o .= '<div class="tile flat"><span class="tl2">' . h(t($x[0])) . '</span><b>' . h($x[1]) . '</b></div>';
     $o .= '</div>';
-    if (!$rows) return $o . '<div class="card"><div class="empty big">' . ICON['wl'] . '<br>' . h(t('q.empty')) . '</div></div>' . queue_history();
-    $o .= '<div class="card qlist"><div class="qbar"><label class="ck2"><input type="checkbox" data-all aria-label="' . h(t('q.selall')) . '"><span data-selected>' . h(t('q.selall')) . '</span></label><div class="qb">';
+    if (!$rows) return $o . '<div class="card"><div class="empty' . ($n['n'] ? '' : ' big') . '">' . ICON[$n['n'] ? 'search' : 'wl'] . '<br>' . h(t($n['n'] ? 'q.empty.f' : 'q.empty')) . '</div></div>' . queue_past() . queue_history();
+    $o .= '<div class="card qlist"><div class="card-h"><h2>' . h(t('q.now')) . ' <span class="cnt">' . count($rows) . '</span></h2></div><div class="qbar"><label class="ck2"><input type="checkbox" data-all aria-label="' . h(t('q.selall')) . '"><span data-selected>' . h(t('q.selall')) . '</span></label><div class="qb">';
     foreach (['send' => 'send', 'hold' => 'pause', 'release' => 'play', 'requeue' => 'refresh', 'delete' => 'trash'] as $op => $ic)
         $o .= '<button type="button" class="ghost' . ($op === 'delete' ? ' danger' : '') . '" data-op="' . $op . '" data-sel disabled>' . mic($ic) . h(t('q.b.' . $op)) . '</button>';
     $o .= '</div><div class="qb end"><button type="button" class="btn" data-op="send" data-ids="ALL">' . ICON['send'] . h(t('q.b.sendall')) . '</button><button type="button" class="ghost danger" data-op="delete" data-ids="ALL">' . ICON['trash'] . h(t('q.b.deleteall')) . '</button></div></div>';
@@ -468,7 +515,7 @@ function queue_body(): string {
             . '<button type="button" class="icon-btn" data-op="' . ($held ? 'release' : 'hold') . '" data-ids="' . $one . '" title="' . h(t($held ? 'q.b.release' : 'q.b.hold')) . '" aria-label="' . h(t($held ? 'q.b.release' : 'q.b.hold')) . '">' . mic($held ? 'play' : 'pause') . '</button>'
             . '<button type="button" class="icon-btn danger" data-op="delete" data-ids="' . $one . '" title="' . h(t('q.b.delete')) . '" aria-label="' . h(t('q.b.delete')) . '">' . ICON['trash'] . '</button></span></div>';
     }
-    return $o . '</div>' . queue_history();
+    return $o . '</div>' . queue_past() . queue_history();
 }
 function queue_history(): string {
     $rows = mq("SELECT ts, user, action, state, affected, IF(state = 'error', LEFT(result, 300), '') AS result FROM greylistui.queue_action WHERE action <> 'headers' ORDER BY id DESC LIMIT 10")->fetchAll();
@@ -478,7 +525,7 @@ function queue_history(): string {
     return $o . '</tbody></table></div>';
 }
 function queue_page(): string {
-    return '<div data-list="queue"></div><div id="mbody">' . queue_body() . '</div>';
+    return '<div class="fbar" data-list="queue"><form class="fsearch" method="get" action="' . BASE . '"><input type="hidden" name="tab" value="queue">' . ICON['search'] . '<input type="search" name="q" value="' . h(implode(' ', queue_words())) . '" placeholder="' . h(t('q.search')) . '" autocomplete="off" spellcheck="false" data-q><kbd>/</kbd></form></div><div id="mbody">' . queue_body() . '</div>';
 }
 /* Adds a request and waits a moment for greylist-ui-maillog to carry it out */
 function queue_request(string $action, string $ids): ?array {
@@ -502,7 +549,18 @@ function queue_ids(string $s): ?string {
 /* POST actions of these pages; false = not one of them */
 function mail_action(string $act, string $back): bool {
     if ($act === 'queue') {
-        $op = (string)($_POST['op'] ?? ''); $ids = queue_ids((string)($_POST['ids'] ?? ''));
+        $op = (string)($_POST['op'] ?? '');
+        if ($op === 'clear') {
+            $ids = (string)($_POST['ids'] ?? ''); $w = QH_WHERE; $p = [];
+            if ($ids !== 'ALL') {
+                $p = array_values(array_filter(array_map('intval', array_filter((array)json_decode($ids, true), 'is_scalar'))));
+                if (!$p || count($p) > 5000) fail($back, t('err.action'));
+                $w .= ' AND m.id IN (' . implode(',', array_fill(0, count($p), '?')) . ')';
+            }
+            flash(t('qh.done', mq("INSERT IGNORE INTO greylistui.queue_cleared (mail_id) SELECT m.id FROM greylistui.mail m WHERE $w", $p)->rowCount()));
+            return true;
+        }
+        $ids = queue_ids((string)($_POST['ids'] ?? ''));
         if (!in_array($op, QOPS, true) || $ids === null) fail($back, t('err.action'));
         $r = queue_request($op, $ids);
         if ($r === null) flash(t('q.r.wait'), false);
@@ -577,8 +635,8 @@ function mail_part(string $tab, string $part): never {
     try {
         if ($part === 'drawer') echo mail_drawer();
         else echo match ($tab) { 'mail' => mail_body(mail_filters()), 'queue' => queue_body(), default => log_body() };
-    } catch (PDOException $e) {
-        error_log('greylist-ui: ' . $e->getMessage());
+    } catch (Throwable $e) {
+        error_log('greylist-ui: ' . $e);
         http_response_code(500);
     }
     exit;
@@ -586,9 +644,15 @@ function mail_part(string $tab, string $part): never {
 function mail_view(string $tab): string {
     $box = mail_service_box();
     if (!mail_ready()) return $box;
-    $o = ($box !== '' ? '<div class="svc">' . $box . '</div>' : '') . match ($tab) { 'mail' => mail_page(), 'queue' => queue_page(), default => log_page() };
+    try {
+        $page = match ($tab) { 'mail' => mail_page(), 'queue' => queue_page(), default => log_page() };
+    } catch (Throwable $e) {   // never an empty page
+        error_log('greylist-ui: ' . $e);
+        return $box . status_box('bad', 'alert', t('pg.err'), h(t('pg.err.sub', $e->getMessage())));
+    }
+    $o = ($box !== '' ? '<div class="svc">' . $box . '</div>' : '') . $page;
     $o .= form_open($tab, 'queue', 'id="qform" hidden data-confirm="" data-title="' . h(t('q.c.title')) . '"') . '<input type="hidden" name="op"><input type="hidden" name="ids"></form>';
-    $txt = ['sel' => t('q.sel', 0), 'selall' => t('q.selall'), 'delete' => t('q.c.delete', 0), 'deleteall' => t('q.c.deleteall'), 'requeue' => t('q.c.requeue', 0), 'sendall' => t('q.c.sendall')];
+    $txt = ['sel' => t('q.sel', 0), 'selall' => t('q.selall'), 'delete' => t('q.c.delete', 0), 'deleteall' => t('q.c.deleteall'), 'requeue' => t('q.c.requeue', 0), 'sendall' => t('q.c.sendall'), 'clear' => t('qh.c.sel', 0), 'clearall' => t('qh.c.all'), 'ok.clear' => t('qh.clear1')];
     foreach (QOPS as $op) $txt['ok.' . $op] = t('q.b.' . $op);
     $open = isset($_GET['mid']) || isset($_GET['qid']);
     return $o . '<dialog class="drawer xl" id="mdrawer"' . ($open ? ' data-open' : '') . '>' . ($open ? mail_drawer() : '') . '</dialog><div class="ctip" hidden></div><script type="application/json" id="mtxt">' . json_encode($txt, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) . '</script>';
@@ -680,11 +744,13 @@ main.wide{max-width:1480px}
 .ck2{display:inline-flex;align-items:center;gap:11px;font-size:13px;font-weight:600;color:var(--soft);cursor:pointer;min-width:112px}.qb{display:flex;gap:7px;flex-wrap:wrap}.qb.end{margin-left:auto}
 .qlist input[type=checkbox]{width:17px;height:17px;margin:0;padding:0;accent-color:var(--acc);cursor:pointer;flex:none}
 .qrow{display:grid;grid-template-columns:17px minmax(0,1fr) auto 78px auto;gap:14px;align-items:center;padding:12px 20px;border-bottom:1px solid var(--line);cursor:pointer;transition:background .12s}.qrow:last-child{border:0}.qrow:hover{background:rgba(139,124,255,.05)}.qrow:has(input:checked){background:rgba(139,124,255,.10)}
+.qrow.past{grid-template-columns:17px minmax(0,1fr) 122px 116px auto}.qrow.past .badge{justify-self:start}.mday.flow{position:static}.qrow.past .qwhy{color:var(--mute)}
+.card-h h2 .cnt{margin-left:6px}
 .qwhy{font-size:12.5px;color:var(--warn);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.qmeta{text-align:right}.qmeta b{display:block;font-size:13px;font-weight:600;white-space:nowrap}.qmeta small{color:var(--mute);font-size:12px}
 .empty.big{padding:70px 20px;font-size:15px}.empty.big svg{width:46px;height:46px;color:var(--ok);opacity:1;padding:11px;border-radius:50%;background:rgba(52,211,153,.12);margin-bottom:14px}
 @media (max-width:1150px){.tiles{grid-template-columns:repeat(3,1fr)}}
 @media (max-width:760px){nav .ng{display:none}.tiles{grid-template-columns:repeat(2,1fr)}.mrow{grid-template-columns:32px minmax(0,1fr) auto;gap:4px 12px;padding:11px 14px}.mrow .mtags{grid-column:2;grid-row:2;justify-content:flex-start}.mrow .mst{grid-column:3;grid-row:1}.mrow .mtm{grid-column:3;grid-row:2}.mrow .msz{display:none}
-.qrow{grid-template-columns:17px minmax(0,1fr) auto;padding:12px 14px}.qrow .qmeta{display:none}.qrow .qi{grid-column:2/-1}.seg2{overflow-x:auto;max-width:100%}.journey{grid-auto-flow:row;gap:16px}.journey li{grid-template-columns:44px 1fr;justify-items:start;text-align:left;column-gap:14px}.journey .ji{grid-row:1/6}.journey li>*:not(.ji){grid-column:2}.journey li+li:before{display:none}
+.qrow,.qrow.past{grid-template-columns:17px minmax(0,1fr) auto;padding:12px 14px}.qrow .qmeta{display:none}.qrow .qi{grid-column:2/-1}.seg2{overflow-x:auto;max-width:100%}.journey{grid-auto-flow:row;gap:16px}.journey li{grid-template-columns:44px 1fr;justify-items:start;text-align:left;column-gap:14px}.journey .ji{grid-row:1/6}.journey li>*:not(.ji){grid-column:2}.journey li+li:before{display:none}
 .rl{grid-template-columns:minmax(0,1fr) 52px}.rl>:nth-child(2){display:none}.mf>div{grid-template-columns:1fr;gap:0}.ln{grid-template-columns:auto minmax(0,1fr) auto}.ln code{grid-column:1/-1}.gv{align-items:flex-start;flex-direction:column;gap:8px}.dr-b,.dr-h{padding-left:16px;padding-right:16px}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 CSS;
@@ -697,7 +763,7 @@ const MAIL_JS = <<<'JS'
   ['mid', 'qid'].forEach(function (k) { url.searchParams.delete(k); });
   function part(u, p) { var x = new URL(u, location.href); x.searchParams.set('part', p); return x; }
   function get(u) { return fetch(u, { credentials: 'same-origin', redirect: 'error' }).then(function (r) { if (!r.ok) throw 0; return r.text(); }); }
-  function checked() { return Array.prototype.map.call(body.querySelectorAll('.qrow input:checked'), function (c) { return c.value; }); }
+  function checked(list) { return Array.prototype.map.call((list || body).querySelectorAll('.qrow input:checked'), function (c) { return c.value; }); }
   function load(quiet) {
     var n = ++seq, keep = checked(), open = body.querySelector('.mtable[open]');
     if (!quiet) body.classList.add('busy');
@@ -786,31 +852,33 @@ const MAIL_JS = <<<'JS'
     if (e.ctrlKey || e.metaKey || e.target.closest('button,input,label')) return;
     var a = e.target.closest('a[data-mail]'), n = e.target.closest('a[data-nav]'), r = e.target.closest('.qrow');
     if (a) { e.preventDefault(); openMail(a.href, a.classList.contains('mrow') ? a : null); }
-    else if (n) { e.preventDefault(); go(n.href); if (n.closest('.pager')) scrollTo({ top: 0, behavior: 'smooth' }); }
+    else if (n) { e.preventDefault(); go(n.href); if (n.closest('.pager') && kind !== 'queue') scrollTo({ top: 0, behavior: 'smooth' }); }
     else if (r && !String(getSelection())) openMail(new URL(r.dataset.href, location.href).href, r);
   });
 
   /* queue */
   function count() {
-    var all = body.querySelector('[data-all]'); if (!all) return;
-    var n = checked().length, total = body.querySelectorAll('.qrow').length;
-    all.checked = n > 0 && n === total; all.indeterminate = n > 0 && n < total;
-    body.querySelector('[data-selected]').textContent = n ? txt.sel.replace('0', n) : txt.selall;
-    body.querySelectorAll('[data-sel]').forEach(function (b) { b.disabled = !n; });
+    body.querySelectorAll('.qlist').forEach(function (list) {
+      var all = list.querySelector('[data-all]'); if (!all) return;
+      var n = checked(list).length, total = list.querySelectorAll('.qrow').length;
+      all.checked = n > 0 && n === total; all.indeterminate = n > 0 && n < total;
+      list.querySelector('[data-selected]').textContent = n ? txt.sel.replace('0', n) : txt.selall;
+      list.querySelectorAll('[data-sel]').forEach(function (b) { b.disabled = !n; });
+    });
   }
   body.addEventListener('change', function (e) {
-    if (e.target.matches('[data-all]')) body.querySelectorAll('.qrow input').forEach(function (c) { c.checked = e.target.checked; });
+    if (e.target.matches('[data-all]')) e.target.closest('.qlist').querySelectorAll('.qrow input').forEach(function (c) { c.checked = e.target.checked; });
     count();
   });
   document.addEventListener('click', function (e) {
     var b = e.target.closest('[data-op]'); if (!b) return;
-    var f = document.getElementById('qform'), op = b.dataset.op, ids = b.hasAttribute('data-sel') ? JSON.stringify(checked()) : b.dataset.ids, all = ids === 'ALL';
+    var f = document.getElementById('qform'), op = b.dataset.op, ids = b.hasAttribute('data-sel') ? JSON.stringify(checked(b.closest('.qlist'))) : b.dataset.ids, all = ids === 'ALL';
     f.elements.op.value = op; f.elements.ids.value = ids;
-    var ask = op === 'delete' ? (all ? txt.deleteall : txt.delete) : op === 'requeue' ? txt.requeue : all ? txt.sendall : '';
+    var ask = op === 'delete' ? (all ? txt.deleteall : txt.delete) : op === 'clear' ? (all ? txt.clearall : txt.clear) : op === 'requeue' ? txt.requeue : all ? txt.sendall : '';
     if (dr.open) dr.close();
     if (!ask) { document.body.classList.add('loading'); f.submit(); return; }
     f.dataset.confirm = all ? ask : ask.replace('0', JSON.parse(ids).length);
-    f.dataset.ok = txt['ok.' + op]; f.dataset.danger = op === 'delete' ? '1' : '';
+    f.dataset.ok = txt['ok.' + op]; f.dataset.danger = op === 'delete' || op === 'clear' ? '1' : '';
     f.requestSubmit();
   });
 

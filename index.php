@@ -7,7 +7,7 @@
 declare(strict_types=1);
 
 // Read by install.sh, greylist-ui-update and tools/build-release.sh; keep it on one line.
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 
 // Show times in the server's own time zone (php.ini often says UTC).
 if (true) {

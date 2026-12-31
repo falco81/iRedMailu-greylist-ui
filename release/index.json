@@ -2,6 +2,18 @@
   "name": "iRedMailu-greylist-ui",
   "releases": [
     {
+      "version": "1.2.1",
+      "date": "2026-12-31",
+      "file": "iRedMailu-greylist-ui-1.2.1.tar.gz",
+      "size": 93857,
+      "sha256": "89e6f99d578796bf76496c9e115084e059cf29efaa8bbff3c7cf88d97c694ac4",
+      "notes": [
+        "Fixed: the Mail log page was empty on servers with PHP 8.1 or newer.",
+        "New: Queue history. All messages that left the queue, with search, and buttons to clear one message, selected messages or the whole history.",
+        "If a mail page cannot be loaded, it shows the reason instead of an empty page."
+      ]
+    },
+    {
       "version": "1.2.0",
       "date": "2026-12-30",
       "file": "iRedMailu-greylist-ui-1.2.0.tar.gz",

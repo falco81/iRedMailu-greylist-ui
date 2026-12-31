@@ -162,6 +162,8 @@ CREATE TABLE IF NOT EXISTS greylistui.queue_action (
   ids MEDIUMTEXT NOT NULL, state ENUM('new','running','done','error') NOT NULL DEFAULT 'new', affected INT NOT NULL DEFAULT 0, result MEDIUMTEXT NULL, KEY state (state)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 CREATE TABLE IF NOT EXISTS greylistui.setting (name VARCHAR(40) NOT NULL PRIMARY KEY, value VARCHAR(255) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS greylistui.queue_cleared (mail_id BIGINT UNSIGNED NOT NULL PRIMARY KEY) ENGINE=InnoDB;
+GRANT INSERT ON greylistui.queue_cleared TO 'greylistui'@'localhost';
 GRANT INSERT (ts, user, action, ids) ON greylistui.queue_action TO 'greylistui'@'localhost';
 GRANT INSERT, UPDATE ON greylistui.setting TO 'greylistui'@'localhost';
 SQL

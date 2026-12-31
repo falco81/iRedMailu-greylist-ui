@@ -2,6 +2,12 @@
 
 Every change of the application gets a new version. The notes below are shown in the web interface when an update is offered.
 
+## 1.2.1 - 2026-12-31
+
+- Fixed: the Mail log page was empty on servers with PHP 8.1 or newer.
+- New: Queue history. All messages that left the queue, with search, and buttons to clear one message, selected messages or the whole history.
+- If a mail page cannot be loaded, it shows the reason instead of an empty page.
+
 ## 1.2.0 - 2026-12-30
 
 - New: Mail log. Every received, sent and refused message with a chart, filters, search, live updates and its complete path through the server.
