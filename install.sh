@@ -12,7 +12,7 @@ SITE=/etc/nginx/sites-available/00-default-ssl.conf
 STATE=/var/lib/greylist-ui
 OUT=/var/lib/greylist-ui-update
 LOGCONF=/etc/greylist-ui/maillog.cnf
-FILES="index.php mail.php greylist.tmpl greylist-ui-update greylist-ui-maillog release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service systemd/greylist-ui-maillog.service"
+FILES="index.php mail.php backup.php backup.js greylist.tmpl greylist-ui-update greylist-ui-maillog greylist-ui-backup release.pub systemd/greylist-ui-update.path systemd/greylist-ui-update.service systemd/greylist-ui-maillog.service systemd/greylist-ui-backup.service"
 MODE=install
 
 usage() {
@@ -58,7 +58,7 @@ fi
 command -v curl >/dev/null || die "missing curl"
 mysql -e 'SELECT 1 FROM iredapd.greylisting LIMIT 1' >/dev/null || die "cannot access the iredapd database (check /root/.my.cnf)"
 php -m | grep -i pdo_mysql >/dev/null || die "PHP is missing the pdo_mysql extension"
-for f in index.php mail.php; do php -l "$TU/$f" >/dev/null || die "$f is damaged"; done
+for f in index.php mail.php backup.php; do php -l "$TU/$f" >/dev/null || die "$f is damaged"; done
 python3 -c 'import pymysql' || die "Python is missing the pymysql module (package python3-PyMySQL)"
 openssl pkey -pubin -in "$TU/release.pub" -noout || die "release.pub is damaged"
 
@@ -83,7 +83,9 @@ finish() {
             if [ -e "$SAVED/$i" ]; then cp -a --remove-destination "$SAVED/$i" "${CHANGED[$i]}"; else rm -f "${CHANGED[$i]}"; fi
         done
         systemctl daemon-reload || true
-        if [ -f /etc/systemd/system/greylist-ui-maillog.service ]; then systemctl restart greylist-ui-maillog.service || true; fi
+        for i in greylist-ui-maillog greylist-ui-backup; do
+            if [ -f "/etc/systemd/system/$i.service" ]; then systemctl restart "$i.service" || true; fi
+        done
         if nginx -t 2>/dev/null; then systemctl reload nginx || true; fi
     fi
     rm -rf "$SAVED"
@@ -185,6 +187,10 @@ put 0644 systemd/greylist-ui-update.path /etc/systemd/system/greylist-ui-update.
 put 0644 systemd/greylist-ui-update.service /etc/systemd/system/greylist-ui-update.service
 put 0755 greylist-ui-maillog /usr/local/sbin/greylist-ui-maillog
 put 0644 systemd/greylist-ui-maillog.service /etc/systemd/system/greylist-ui-maillog.service
+put 0755 greylist-ui-backup /usr/local/sbin/greylist-ui-backup
+put 0644 systemd/greylist-ui-backup.service /etc/systemd/system/greylist-ui-backup.service
+put 0644 backup.js "$WEB/backup.js"
+put 0644 backup.php "$WEB/backup.php"
 put 0644 mail.php "$WEB/mail.php"
 put 0644 index.php "$WEB/index.php"
 
@@ -205,10 +211,19 @@ fi
 nginx -t || die "nginx -t failed"
 systemctl reload nginx
 
-# 6. services: the updater starts only when the web asks for it, the mail log indexer runs all the time
+# 6. programs for backups to other servers; everything else works without them
+MISSING=()
+command -v sftp >/dev/null || MISSING+=(openssh-clients)
+command -v smbclient >/dev/null || MISSING+=(samba-client)
+if [ ${#MISSING[@]} -gt 0 ]; then
+    timeout 300 dnf -y -q install "${MISSING[@]}" </dev/null ||
+        echo "WARNING: could not install ${MISSING[*]}; backups over SSH or to a Windows share need them: dnf install ${MISSING[*]}" >&2
+fi
+
+# 7. services: the updater starts only when the web asks for it, the others run all the time
 systemctl daemon-reload
-systemctl enable greylist-ui-update.path greylist-ui-maillog.service
-systemctl restart greylist-ui-update.path greylist-ui-maillog.service
+systemctl enable greylist-ui-update.path greylist-ui-maillog.service greylist-ui-backup.service
+systemctl restart greylist-ui-update.path greylist-ui-maillog.service greylist-ui-backup.service
 
 echo
 echo "DONE: version $NEW, https://$(hostname -f 2>/dev/null || hostname)/greylist/"

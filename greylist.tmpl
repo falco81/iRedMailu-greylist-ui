@@ -10,4 +10,10 @@ location ^~ /greylist/ {
     include /etc/nginx/templates/fastcgi_php.tmpl;
     fastcgi_param SCRIPT_FILENAME /opt/www/greylist/index.php;
     fastcgi_param SCRIPT_NAME /greylist/index.php;
+    client_max_body_size 8m;
+}
+# Prepared encrypted backups. Only index.php can send a browser here, after it has checked the administrator.
+location ^~ /greylist-backup-files/ {
+    internal;
+    alias /var/lib/greylist-ui-backup/files/;
 }

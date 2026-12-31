@@ -1,6 +1,6 @@
 # iRedMailu-greylist-ui
 
-A self-hosted web interface for **[iRedMail](https://www.iredmail.org/)**: the complete **mail log** with spam and virus diagnostics, the **mail queue**, and **greylisting**.
+A self-hosted web interface for **[iRedMail](https://www.iredmail.org/)**: the complete **mail log** with spam and virus diagnostics, the **mail queue**, **greylisting**, and **encrypted remote backups** of the whole server.
 
 The open-source edition of iRedAdmin has no greylisting settings, no mail log and no queue management, so these tasks normally mean reading log files and typing commands. This UI covers them in the browser and signs you in with your existing **iRedAdmin global administrator** account.
 
@@ -28,6 +28,13 @@ The open-source edition of iRedAdmin has no greylisting settings, no mail log an
 - **Reverse DNS:** block or allow sending servers by their reverse DNS name.
 - **Delayed mail:** what greylisting is holding right now, plus the senders that already passed. Click a message for its details: a timeline of when the retry is accepted and when the record expires, the server's reverse DNS, a checklist of why it was delayed (exceptions, trusted domains, the sender's live SPF record), and one-click fixes.
 
+### Backups
+
+- **Everything in one file:** all databases with their users, all mailboxes, configuration, certificates, DKIM keys, the queue, and the list of packages. The file is encrypted with your password (AES-256).
+- **Places:** a folder, SFTP, SCP, FTPS, FTP and Windows shares (SMB), up to 20 at once, with SSH keys, client certificates and server verification.
+- **Schedule:** every day or week, with automatic removal of old backups and a regular check that the newest one can be restored.
+- **Restore:** from the browser by parts, or with one command on a new empty server. See [Backups and disaster recovery](#backups-and-disaster-recovery).
+
 ### General
 
 - **Live search** in every list (press `/` to focus, `Esc` to clear).
@@ -46,6 +53,8 @@ The open-source edition of iRedAdmin has no greylisting settings, no mail log an
 | ![Delayed mail](docs/screenshots/pending.png) | ![SPF domains](docs/screenshots/domains.png) |
 | **Sign in** | **Exceptions** |
 | ![Sign in](docs/screenshots/login.png) | ![Exceptions](docs/screenshots/wl.png) |
+| **Backups** | |
+| ![Backups](docs/screenshots/backups.png) | |
 | **Search** | **Confirmation** |
 | ![Search](docs/screenshots/search.png) | ![Confirmation](docs/screenshots/confirm.png) |
 
@@ -67,7 +76,7 @@ Developed against iRedMail 1.8.11 (iRedAPD 6.4, iRedAdmin 2.8.1, MariaDB 10.5, P
 Download the package from [`release/`](release/) on the mail server and run the installer as root:
 
 ```bash
-VERSION=1.2.1
+VERSION=1.3.0
 curl -fLO https://raw.githubusercontent.com/falco81/iRedMailu-greylist-ui/main/release/iRedMailu-greylist-ui-$VERSION.tar.gz
 tar xzf iRedMailu-greylist-ui-$VERSION.tar.gz
 cd iRedMailu-greylist-ui-$VERSION
@@ -100,7 +109,8 @@ The installer never checks the release signature. See [Updating](#updating) for 
 | Configuration | Writes `/etc/greylist-ui/config.php`, readable by root and the php-fpm group only. |
 | Mail history | Creates the database `greylistui` and its user `greylistuilog@localhost`, whose random password is in `/etc/greylist-ui/maillog.cnf`, readable by root only. |
 | Mail log service | Installs `/usr/local/sbin/greylist-ui-maillog` and starts `greylist-ui-maillog.service`. |
-| Application | Copies `index.php` and `mail.php` to `/opt/www/greylist/`. |
+| Backup service | Installs `/usr/local/sbin/greylist-ui-backup`, starts `greylist-ui-backup.service`, and installs the packages `openssh-clients` and `samba-client` when they are missing. |
+| Application | Copies `index.php`, `mail.php`, `backup.php` and `backup.js` to `/opt/www/greylist/`. |
 | Web state | Creates `/var/lib/greylist-ui/`, owned by the php-fpm user, for login throttling and update requests. |
 | Updater | Installs `/usr/local/sbin/greylist-ui-update`, the units `greylist-ui-update.path` and `greylist-ui-update.service`, the public release key `/etc/greylist-ui/release.pub`, and creates `/var/lib/greylist-ui-update/`. |
 | Allowed networks | Writes `/etc/nginx/greylist-allow.conf`. |
@@ -189,6 +199,62 @@ The service `greylist-ui-maillog` runs as root, because only root can read the m
 - **Virus check:** the mail log only contains the final result of Amavis, not the name of the scanner.
 - **Privacy:** the history contains addresses, subjects and IP addresses of all users, for as long as you set in the settings. It does not contain the content of messages.
 
+## Backups and disaster recovery
+
+1. Open **Backups** and set a password. **Keep it somewhere else than on this server.** Without it nobody can open the backups.
+2. Add a place, click **Try**, and confirm the key or certificate of the server when it is asked for. Use at least one place outside this server.
+3. Choose how often backups are made, then click **Back up now** and **Try the newest**.
+
+### What is in a backup
+
+| Part | Contents |
+| --- | --- |
+| Databases | Every database, each in its own SQL dump, and the database users with their rights. |
+| Mail | All mailboxes and Sieve filters. |
+| System | `/etc`, `/root`, `/home`, `/opt`, `/srv`, `/usr/local`, `/var/www`, `/var/lib`, `/var/spool`, files in `/usr` that belong to no package, and the lists of packages, users and services. |
+| Yours | Folders entered in **Other folders**, and `/var/log` when **Logs too** is on. |
+
+Packages, virus signatures and caches are not included, they are downloaded again. Network drives and other backups are skipped.
+
+A backup is built on the disk with the most free space, either in `/var/lib/greylist-ui-backup` or in a local folder used as a place. It needs about as much free space as the finished file has. The backup stops when less than 512 MB would remain, so it never fills the disk of the mail server.
+
+### Restore on a running server
+
+Use **Backups there** or **Restore from a file**, or the command line:
+
+```bash
+sudo /usr/local/sbin/greylist-ui-backup restore FILE --yes
+```
+
+Databases and configuration are replaced, mailboxes only get back the messages they miss. The databases and the configuration from before are saved to `/var/lib/greylist-ui-backup/before-restore`, and are returned when a service does not start. The queue, network, disks and boot settings, and the `root` account of the database are left alone.
+
+### Build the server again after a disaster
+
+Install a minimal system of the same major version with internet access, and do **not** install iRedMail. Copy the backup there and run as root:
+
+```bash
+dnf -y install python3 openssl tar gzip
+```
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | tar xz iRedMail-backup/greylist-ui-backup
+```
+
+```bash
+python3 iRedMail-backup/greylist-ui-backup restore FILE --new-server --yes
+```
+
+It adds the users, installs the packages, and restores the databases, configuration and mail. Then restart the server. When its IP address is a new one, change your DNS records. Messages that were waiting in the queue are put on hold, because they may have been delivered after the backup was made. Release them on the page **Queue**.
+
+The same instructions are stored next to every backup as `...-RESTORE.md`. The file can also be opened without this program, with `openssl` and `tar`.
+
+### Protection of backups
+
+- The file is encrypted while it is being made. It never touches the disk in plain form.
+- The work is done by a service that runs as root. The web application reaches it only through a local socket, and the service checks the password of a global administrator by itself. A compromised PHP process alone cannot read or restore a backup.
+- Passwords and private keys of the places are in `/var/lib/greylist-ui-backup/state.json`, readable by root only. A copy is inside the encrypted backup, so that a restored server continues with its backups.
+- When the address of a place changes, its password has to be entered again. The key or certificate of a server must match the confirmed one.
+
 ## Security
 
 - **Network restriction:** Nginx allows only the networks in `greylist-allow.conf`.
@@ -198,6 +264,7 @@ The service `greylist-ui-maillog` runs as root, because only root can read the m
 - **Brute force:** 5 failed sign-ins from one IP lock it out for 15 minutes. Successful and failed sign-ins are logged with the prefix `greylist-ui:` to the PHP-FPM log in `/var/log/php-fpm/`.
 - **Updates:** see [How online updates are protected](#how-online-updates-are-protected).
 - **Mail log and queue:** see [How the mail log works](#how-the-mail-log-works).
+- **Backups:** see [Protection of backups](#protection-of-backups).
 - **CSRF:** every form carries an HMAC token, and cross-site requests are rejected using `Sec-Fetch-Site`.
 - **Headers:** strict Content Security Policy, `X-Frame-Options: DENY`, `no-store` caching.
 
@@ -241,7 +308,7 @@ The UI writes to the same tables that `greylisting_admin.py` uses, and iRedAPD r
 sudo bash uninstall.sh
 ```
 
-This removes the application, its configuration, the Nginx include, the allow list, the database users and the mail history. Your greylisting settings in the `iredapd` database are kept.
+This removes the application, its configuration, the Nginx include, the allow list, the database users, the mail history and the settings of the backups. Your greylisting settings in the `iredapd` database and finished backups in all places are kept.
 
 ## Troubleshooting
 
@@ -257,6 +324,7 @@ This removes the application, its configuration, the Nginx include, the allow li
 | "The signature is not valid" | The files are damaged, or the release keys were replaced. In the second case upgrade once with `bash install.sh --upgrade`. |
 | The UI disappeared after an iRedMail upgrade | Run `install.sh` again. |
 | The mail log is empty or old | `systemctl status greylist-ui-maillog` and `journalctl -u greylist-ui-maillog`. |
+| "The backup service does not answer" | `systemctl status greylist-ui-backup` and `journalctl -u greylist-ui-backup`. |
 | An SPF domain shows **0 addresses** | Click it. The panel says whether it is covered by another domain, waiting for the cron job, or has nothing to resolve. |
 | SPF details are empty for every domain | PHP cannot resolve DNS. Check `/etc/resolv.conf` on the server. |
 
@@ -266,12 +334,14 @@ This removes the application, its configuration, the Nginx include, the allow li
 | --- | --- |
 | `index.php` | The web application, no dependencies. |
 | `mail.php` | Its mail log, queue and server log pages. |
+| `backup.php`, `backup.js` | Its page Backups. |
+| `greylist-ui-backup` | Service and command that makes, sends, checks and restores backups. |
 | `greylist-ui-maillog` | Service that reads the mail logs and runs the queue operations. |
 | `greylist.tmpl` | Nginx location block. |
 | `install.sh` | Installer and offline upgrade. |
 | `uninstall.sh` | Removal script. |
 | `greylist-ui-update` | Online updater, run by systemd or from the command line. |
-| `systemd/` | Units of the updater and of the mail log service. |
+| `systemd/` | Units of the updater, the mail log service and the backup service. |
 | `release.pub` | Public release key. |
 | `release/` | Signed packages and `index.json`, the list of versions. |
 | `tools/build-release.sh` | Builds and signs a release. |

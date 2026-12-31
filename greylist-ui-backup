@@ -1,0 +1,2764 @@
+#!/usr/bin/python3
+"""Backups of the whole mail server for iRedMailu-greylist-ui, with a scheduler and a restore.
+
+A backup is one file: a tar.gz with all databases, configuration, mailboxes, keys and programs that
+are not in a package, locked with a password in the format of
+"openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256". It can be opened without this program.
+The archive goes through the lock in one pass, it never touches the disk unlocked.
+
+The daemon runs as root. The web interface talks to it through a Unix socket and has to show a
+token that is given only for the password of a global administrator. Passwords and keys of the
+places stay in /var/lib/greylist-ui-backup, which only root can read.
+
+This file needs nothing but Python 3 and the programs of the system, so that the copy in every
+backup can restore a new server.
+"""
+import base64, binascii, calendar, collections, contextlib, fcntl, ftplib, getpass, grp, gzip, hashlib, hmac, io, json, os
+import pwd, re, secrets, shutil, signal, socket, ssl, stat, struct, subprocess, sys, tarfile, tempfile, threading, time
+import traceback, zlib
+from datetime import datetime, timedelta
+from urllib.parse import quote
+
+STATE = '/var/lib/greylist-ui-backup'
+RUN = '/run/greylist-ui-backup'
+SOCK = RUN + '/api.sock'
+FILES, BEFORE = STATE + '/files', STATE + '/before-restore'
+WEB = '/opt/www/greylist/index.php'
+LOCAL = '/var/backups/iRedMail'
+URL = 'https://github.com/falco81/iRedMailu-greylist-ui'
+TOP = 'iRedMail-backup/'
+APPDB = 'greylistui'
+ITER = 600000
+SPARE = 512 << 20
+MAX_TARGETS, KEEP_BEFORE, SESSION = 20, 3, 8 * 3600
+PORTS = {'ftp': 21, 'ftps': 21, 'sftp': 22, 'scp': 22, 'smb': 445}
+NAME_RE = re.compile(r'^iRedMail-backup-([A-Za-z0-9_.-]+)-(\d{8}-\d{6})\.tar\.gz\.enc$')
+CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+
+
+class Fail(Exception):
+    """An error with a code that the web interface translates."""
+    def __init__(self, code, detail=''):
+        super().__init__(('%s: %s' % (code, detail)).rstrip(': '))
+        self.code, self.detail = code, str(detail).strip()[:1500]
+
+
+def code_of(e):
+    if isinstance(e, Fail):
+        return e.code, e.detail
+    if isinstance(e, OSError) and e.errno == 28:
+        return 'bak_space', ''
+    return 'internal', ('%s: %s' % (type(e).__name__, e))[:1500]
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def iso(t=None):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() if t is None else t))
+
+
+def from_iso(s):
+    return calendar.timegm(time.strptime(s, '%Y-%m-%dT%H:%M:%SZ'))
+
+
+def human(n):
+    for u in ('B', 'kB', 'MB', 'GB', 'TB'):
+        if n < 1024 or u == 'TB':
+            return ('%d %s' if u in ('B', 'kB') else '%.1f %s') % (n, u)
+        n /= 1024
+
+
+def call(args, data=None, timeout=600, env=None, cwd='/'):
+    """Runs a program, gives (code, stdout, stderr) as text."""
+    e = dict(os.environ, LC_ALL='C', **(env or {}))
+    try:
+        p = subprocess.run(args, input=data if data is None or isinstance(data, bytes) else data.encode(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout, env=e, cwd=cwd, stdin=subprocess.DEVNULL if data is None else None)
+    except FileNotFoundError:
+        raise Fail('bak_tool', {'sftp': 'openssh-clients', 'ssh': 'openssh-clients', 'scp': 'openssh-clients', 'ssh-keyscan': 'openssh-clients',
+                                'ssh-keygen': 'openssh', 'smbclient': 'samba-client'}.get(args[0], args[0]))
+    except subprocess.TimeoutExpired:
+        raise Fail('bak_transfer', '%s: timeout' % args[0])
+    return p.returncode, p.stdout.decode('utf-8', 'replace'), p.stderr.decode('utf-8', 'replace')
+
+
+def write_file(path, data, mode=0o600):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+
+
+def free_space(d):
+    s = os.statvfs(d)
+    return s.f_bavail * s.f_frsize
+
+
+def app_version():
+    try:
+        m = re.search(r"^const APP_VERSION = '([0-9.]+)';", open(WEB, encoding='utf-8').read(20000), re.M)
+        return m.group(1) if m else 'unknown'
+    except OSError:
+        return 'none'
+
+
+def first_line(p):
+    try:
+        return open(p, encoding='utf-8', errors='replace').readline().strip()
+    except OSError:
+        return ''
+
+
+def host_name():
+    n = re.sub(r'[^A-Za-z0-9_.]+', '_', socket.gethostname()).strip('_.') or 'server'
+    return n if len(n) <= 40 else n[:31] + '_' + hashlib.sha256(n.encode()).hexdigest()[:8]
+
+
+def name_parts(name):
+    """Host and time of a backup, (None, 0) for another file."""
+    m = NAME_RE.match(name)
+    if not m:
+        return None, 0
+    try:
+        return m.group(1), time.mktime(time.strptime(m.group(2), '%Y%m%d-%H%M%S'))
+    except (ValueError, OverflowError):
+        return m.group(1), 0
+
+
+def guide_name(f):
+    return f[:-len('.tar.gz.enc')] + '-RESTORE.md'
+
+
+def companions(f):
+    return [f + '.sha256', guide_name(f)]
+
+
+# ---------------------------------------------------------------- state
+
+class State:
+    """Settings, places and history in one file that only root can read."""
+    def __init__(self):
+        self.path, self.lock = STATE + '/state.json', threading.RLock()
+        self.d = {}
+        self.load()
+
+    def load(self):
+        with self.lock:
+            try:
+                self.d = json.load(open(self.path, encoding='utf-8'))
+            except FileNotFoundError:
+                self.d = {}
+            s = self.d.setdefault('settings', {})
+            for k, v in (('plan', {'every': 'off', 'day': 0, 'time': '04:15', 'since': 0}), ('keep', 14), ('keepDays', 0), ('verify', 'week'), ('logs', False), ('extra', [])):
+                s.setdefault(k, v)
+            for k, v in (('password', ''), ('oldPassword', ''), ('targets', []), ('runs', []), ('trials', []), ('tries', {}), ('seq', 0)):
+                self.d.setdefault(k, v)
+
+    def save(self):
+        with self.lock:
+            tmp = self.path + '.new'
+            write_file(tmp, json.dumps(self.d))
+            os.replace(tmp, self.path)
+
+    def target(self, i):
+        for t in self.d['targets']:
+            if t['id'] == i:
+                return t
+        raise Fail('bak_no_target')
+
+    def add(self, kind, entry):
+        with self.lock:
+            self.d['seq'] += 1
+            entry['id'] = self.d['seq']
+            self.d[kind] = [entry] + self.d[kind][:99]
+            self.save()
+
+
+def run_ok(r):
+    return not r.get('error') and not any(t.get('error') for t in r.get('targets', []))
+
+
+# ---------------------------------------------------------------- lock of a backup
+
+def derive(password, salt):
+    k = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, ITER, 48)
+    return k[:32].hex(), k[32:].hex()
+
+
+class Locker:
+    """A writable stream: data -> openssl -> file. Counts and hashes what is written."""
+    def __init__(self, path, password):
+        if not password:
+            raise Fail('bak_no_password')
+        self.out = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb', 1 << 20)
+        self.dir, self.error, self.size, self.sha = os.path.dirname(path), None, 0, hashlib.sha256()
+        r, w = os.pipe()
+        os.write(w, password.encode() + b'\n')
+        os.close(w)
+        self.p = subprocess.Popen(['openssl', 'enc', '-aes-256-cbc', '-salt', '-pbkdf2', '-iter', str(ITER), '-md', 'sha256', '-pass', 'fd:%d' % r],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=(r,))
+        os.close(r)
+        self.t = threading.Thread(target=self.pump, daemon=True)
+        self.t.start()
+
+    def pump(self):
+        near = 0
+        try:
+            while True:
+                b = self.p.stdout.read(1 << 18)
+                if not b:
+                    break
+                self.out.write(b)
+                self.sha.update(b)
+                self.size += len(b)
+                near += len(b)
+                if near > 32 << 20:   # a mail server must never run out of space because of a backup
+                    near = 0
+                    if free_space(self.dir) < SPARE:
+                        raise Fail('bak_space', self.dir)
+        except Exception as e:
+            self.error = e
+            self.p.kill()
+
+    def write(self, b):
+        try:
+            self.p.stdin.write(b)
+        except (BrokenPipeError, ValueError):
+            self.t.join(30)
+            raise self.error or Fail('internal', 'openssl')
+        return len(b)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except BrokenPipeError:
+            pass
+        self.t.join()
+        code = self.p.wait()
+        if self.error:
+            raise self.error
+        if code:
+            raise Fail('internal', 'openssl %d' % code)
+        self.out.flush()
+        os.fsync(self.out.fileno())
+        self.out.close()
+
+    def abort(self):
+        with contextlib.suppress(Exception):
+            self.p.kill()
+            self.p.wait()
+            self.t.join(30)
+            self.out.close()
+
+
+@contextlib.contextmanager
+def unlocked(path, passwords):
+    """Opens a backup with the first password that fits, gives a stream of the tar."""
+    with open(path, 'rb') as f:
+        head = f.read(32)
+    if len(head) < 32 or head[:8] != b'Salted__':
+        raise Fail('bak_not_backup')
+    for pw in passwords:
+        if not pw:
+            continue
+        key, iv = derive(pw, head[8:16])
+        r = subprocess.run(['openssl', 'enc', '-d', '-aes-256-cbc', '-nopad', '-K', key, '-iv', iv], input=head[16:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if r.stdout[:3] == b'\x1f\x8b\x08':
+            break
+    else:
+        raise Fail('bak_wrong_password')
+    r, w = os.pipe()
+    os.write(w, pw.encode() + b'\n')
+    os.close(w)
+    p = subprocess.Popen(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', str(ITER), '-md', 'sha256', '-pass', 'fd:%d' % r, '-in', path],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(r,))
+    os.close(r)
+    z = gzip.GzipFile(fileobj=p.stdout)
+    try:
+        yield z
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as e:
+        raise Fail('bak_damaged', e)
+    finally:
+        p.stdout.close()
+        p.kill()
+        p.wait()
+
+
+def entries(stream):
+    """The files of a backup as (name, tarinfo, file). Every name is checked."""
+    with tarfile.open(fileobj=stream, mode='r|', encoding='utf-8', errors='surrogateescape', bufsize=1 << 18) as t:
+        for i in t:
+            n = i.name
+            if not n.startswith(TOP) or '..' in n.split('/') or '\0' in n or not (i.isreg() or i.isdir() or i.issym()):
+                raise Fail('bak_damaged', 'unexpected entry %r' % n[:200])
+            yield n[len(TOP):], i, (t.extractfile(i) if i.isreg() else None)
+    while stream.read(1 << 18):   # reads the check sum at the end
+        pass
+
+
+# ---------------------------------------------------------------- what is on the server
+
+SKIP_DB = {'information_schema', 'performance_schema', 'sys', 'mysql'}
+ROOTS = ['/etc', '/root', '/home', '/opt', '/srv', '/usr/local', '/var/www', '/var/lib', '/var/spool']
+SKIP = {
+    '/etc/mtab', '/etc/ld.so.cache', '/etc/.updated', '/etc/.pwd.lock',
+    '/var/lib/mysql', '/var/lib/rpm', '/var/lib/rpm-state', '/var/lib/dnf', '/var/lib/yum', '/var/lib/PackageKit', '/var/lib/clamav', '/var/lib/selinux',
+    '/var/lib/NetworkManager', '/var/lib/systemd', '/var/lib/containers', '/var/lib/docker', '/var/lib/containerd', '/var/lib/flatpak', '/var/lib/mlocate',
+    '/var/lib/plocate', '/var/lib/kdump', '/var/lib/php/session', '/var/lib/php/opcache', '/var/lib/php/wsdlcache', '/var/lib/nginx/tmp', '/var/lib/private', '/var/lib/os-prober',
+    '/var/lib/greylist-ui-backup', '/var/lib/pgsql', '/var/spool/amavisd/tmp', '/var/spool/abrt', '/var/spool/cups', '/opt/netdata/var/cache', '/root/.cache', '/root/.rpmdb',
+    '/var/backups',
+}
+# These belong to the hardware or to the running system. They are in the backup to look at, but are never put back.
+KEEP = ('fstab', 'crypttab', 'machine-id', 'adjtime', 'resolv.conf', 'default/grub', 'grub2.cfg', 'grub2-efi.cfg', 'grub.d', 'kernel', 'dracut.conf', 'dracut.conf.d', 'lvm', 'mdadm.conf',
+        'multipath', 'multipath.conf', 'iscsi', 'nvme', 'NetworkManager/system-connections', 'sysconfig/network-scripts', 'sysconfig/network', 'udev/rules.d', 'udev/hwdb.bin',
+        'passwd', 'passwd-', 'shadow', 'shadow-', 'group', 'group-', 'gshadow', 'gshadow-', 'subuid', 'subuid-', 'subgid', 'subgid-', 'os-release', 'almalinux-release', 'redhat-release', 'system-release')
+# The programs of this application keep their installed version when it is there.
+OWN = ('/opt/www/greylist', '/usr/local/sbin/greylist-ui-', '/etc/systemd/system/greylist-ui-', '/etc/nginx/templates/greylist.tmpl', '/etc/greylist-ui/release.pub')
+UNITS = ['iredapd', 'iredadmin', 'mlmmjadmin', 'sogod', 'postfix', 'dovecot', 'amavisd', 'fail2ban', 'greylist-ui-maillog']
+REMOTE_FS = {'nfs', 'nfs4', 'cifs', 'smb3', 'fuse.sshfs', 'fuse.glusterfs', 'ceph', 'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'autofs', 'cgroup2', 'overlay', 'fuse.rclone'}
+
+
+def sql(q, timeout=120):
+    c, o, e = call(['mysql', '-N', '-B', '-e', q], timeout=timeout)
+    if c:
+        raise Fail('bak_database', e)
+    return [l.split('\t') for l in o.splitlines()]
+
+
+def sql_try(q):
+    try:
+        return sql(q)
+    except Fail:
+        return []
+
+
+def databases():
+    return [r[0] for r in sql('SHOW DATABASES') if r[0] not in SKIP_DB]
+
+
+def db_users(root):
+    """Statements that make the database users again. Those of the administrator of the database are separate: a
+    running server keeps them, because losing them in the middle would end the restore."""
+    def ask(q):
+        c, o, e = call(['mysql', '-N', '-B', '-r', '-e', q])
+        if c:
+            raise Fail('bak_database', e)
+        return [l for l in o.splitlines() if l.strip()]
+    name = lambda u, h: "'%s'@'%s'" % (u.replace('\\', '\\\\').replace("'", "\\'"), h.replace("'", "\\'"))
+    me = sql('SELECT CURRENT_USER()')[0][0].rpartition('@')[0]
+    cols = {l.lower() for l in ask("SELECT column_name FROM information_schema.columns WHERE table_schema='mysql' AND table_name='user'")}
+    rows = [l.split('\t') for l in ask("SELECT User, Host, %s, %s FROM mysql.user" % (('is_role', 'default_role') if 'is_role' in cols else ("'N'", "''")))]
+    out, last = [], []
+    for u, h, role, default in sorted(rows, key=lambda r: r[2] != 'Y'):
+        if u in ('mariadb.sys', 'mysql.sys', 'mysql.session', 'mysql.infoschema') or (u == me) != root:
+            continue
+        if role == 'Y':
+            n = "'%s'" % u.replace("'", "\\'")
+            out.append('CREATE ROLE IF NOT EXISTS %s' % n)
+        else:
+            n = name(u, h)
+            c = ask('SHOW CREATE USER ' + n)[0]
+            if root:
+                out += ['CREATE USER IF NOT EXISTS ' + n, re.sub('^CREATE', 'ALTER', c)]
+            else:
+                out += ['DROP USER IF EXISTS ' + n, c]
+        for g in ask('SHOW GRANTS FOR ' + n):
+            last.append(g)
+        if default:
+            last.append("SET DEFAULT ROLE '%s' FOR %s" % (default.replace("'", "\\'"), n))
+    last = [l for l in last if not l.startswith('SET DEFAULT ROLE NONE')]
+    return '\n'.join(l.rstrip(';') + ';' for l in out + list(dict.fromkeys(last))) + '\nFLUSH PRIVILEGES;\n-- Dump completed\n'
+
+
+def vmail_db():
+    try:
+        m = re.search(r"'vmail_db'\s*=>\s*'([A-Za-z0-9_]+)'", open('/etc/greylist-ui/config.php').read())
+        return m.group(1) if m else 'vmail'
+    except OSError:
+        return 'vmail'
+
+
+def mail_roots():
+    """Where the mailboxes are, as the database knows it."""
+    db, out = vmail_db(), {'/var/vmail'}
+    for q in ('SELECT DISTINCT storagebasedirectory FROM `%s`.mailbox', "SELECT DISTINCT CONCAT(storagebasedirectory, '/', storagenode) FROM `%s`.mailbox"):
+        out |= {os.path.normpath(r[0]) for r in sql_try(q % db) if r and r[0].startswith('/')}
+    out = sorted(p for p in out if p.count('/') >= 2 and os.path.isdir(p))
+    return [p for p in out if not any(p != o and p.startswith(o + '/') for o in out)]
+
+
+def units_running():
+    c, o, _ = call(['systemctl', 'list-units', '--type=service', '--state=running', '--plain', '--no-legend', '--no-pager'])
+    return [l.split()[0] for l in o.splitlines() if l.strip()]
+
+
+def active(u):
+    return subprocess.run(['systemctl', 'is-active', '-q', u]).returncode == 0
+
+
+def foreign_mounts():
+    out = set()
+    with open('/proc/mounts') as f:
+        for l in f:
+            p = l.split()
+            if p[2] in REMOTE_FS:
+                out.add(p[1].encode().decode('unicode_escape'))
+    return out
+
+
+def not_packaged():
+    """Files in /usr that belong to no package, somebody has put them there."""
+    c, o, _ = call(['rpm', '-qa', '--list'], timeout=300)
+    known = set(o.splitlines())
+    if len(known) < 2000:
+        return []
+    known |= {'/usr' + p for p in known if p.startswith(('/bin/', '/sbin/', '/lib/', '/lib64/'))}
+    out = []
+    skip = {'/usr/local', '/usr/src', '/usr/lib/modules', '/usr/lib/.build-id', '/usr/lib/locale', '/usr/lib/debug', '/usr/lib/sysimage', '/usr/share/mime', '/usr/lib/fontconfig', '/usr/lib/firmware'}
+    for d, ds, fs in os.walk('/usr'):
+        ds[:] = [x for x in ds if os.path.join(d, x) not in skip and x != '__pycache__']
+        for x in fs + [x for x in ds if os.path.islink(os.path.join(d, x))]:
+            p = os.path.join(d, x)
+            if p not in known and not x.endswith(('.cache', '.pyc')):
+                out.append(p)
+    return out
+
+
+class Packer:
+    def __init__(self, tar, job=None):
+        self.t, self.job = tar, job
+        self.files = self.bytes = self.mails = 0
+        self.digest, self.skipped, self.names, self.told = hashlib.sha256(), [], {}, 0
+
+    def owner(self, st):
+        k = (st.st_uid, st.st_gid)
+        if k not in self.names:
+            try:
+                u = pwd.getpwuid(k[0]).pw_name
+            except KeyError:
+                u = ''
+            try:
+                g = grp.getgrgid(k[1]).gr_name
+            except KeyError:
+                g = ''
+            self.names[k] = u, g
+        return self.names[k]
+
+    def note(self, *what):
+        self.digest.update((' '.join(map(str, what)) + '\n').encode('utf-8', 'surrogateescape'))
+
+    def data(self, name, data, mode=0o600):
+        data = data if isinstance(data, bytes) else data.encode('utf-8', 'surrogateescape')
+        i = tarfile.TarInfo(TOP + name)
+        i.size, i.mode, i.mtime = len(data), mode, int(time.time())
+        self.t.addfile(i, io.BytesIO(data))
+        self.note('f', hashlib.sha256(data).hexdigest(), len(data), name)
+        self.files += 1
+
+    def path(self, name, p, must=False):
+        try:
+            self._path(name, p)
+        except FileNotFoundError:
+            if must:
+                raise
+        except (PermissionError, OSError) as e:
+            if must or e.errno == 28 or isinstance(e, (BrokenPipeError,)):
+                raise
+            if len(self.skipped) < 200:
+                self.skipped.append('%s: %s' % (p, e.strerror or e))
+
+    def _path(self, name, p):
+        st = os.lstat(p)
+        i = tarfile.TarInfo(TOP + name)
+        i.mode, i.uid, i.gid, i.mtime = stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, int(st.st_mtime)
+        i.uname, i.gname = self.owner(st)
+        if stat.S_ISDIR(st.st_mode):
+            i.type = tarfile.DIRTYPE
+            self.t.addfile(i)
+            self.note('d', name)
+        elif stat.S_ISLNK(st.st_mode):
+            i.type, i.linkname = tarfile.SYMTYPE, os.readlink(p)
+            self.t.addfile(i)
+            self.note('l', name, i.linkname)
+        elif stat.S_ISREG(st.st_mode):
+            with open(p, 'rb') as f:
+                i.size = os.fstat(f.fileno()).st_size
+                if i.size <= 32 << 20:   # as it is at one moment
+                    b = f.read(i.size)
+                    i.size, src = len(b), io.BytesIO(b)
+                else:
+                    src = f
+                r = Hashing(src, i.size)
+                self.t.addfile(i, r)
+            if r.short and len(self.skipped) < 200:
+                self.skipped.append('%s: changed while it was read' % p)
+            self.note('f', r.sha.hexdigest(), i.size, name)
+            self.files += 1
+            self.bytes += i.size
+            if self.job and self.bytes - self.told > 20 << 20:
+                self.told = self.bytes
+                self.job(human(self.bytes))
+
+    def tree(self, root, skip, mounts, mail=False):
+        """A directory with everything in it. Messages move from new to cur, so new goes first."""
+        stack = [root]
+        while stack:
+            p = stack.pop()
+            name = 'files' + p
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                self.path(name, p)
+                try:
+                    kids = os.listdir(p)
+                except OSError as e:
+                    self.skipped.append('%s: %s' % (p, e.strerror))
+                    continue
+                if mail and os.path.basename(p) in ('new', 'cur') and p.startswith(tuple(m + '/' for m in mail)):
+                    for k in kids:
+                        self.message(p, k)
+                    continue
+                kids.sort(key=lambda k: (k == 'cur', k), reverse=True)
+                # A backup in a backup would double its size with every new one.
+                stack += [c for c in (os.path.join(p, k) for k in kids if not NAME_RE.match(k)) if c not in skip and c not in mounts]
+            else:
+                self.path(name, p)
+
+    def message(self, d, k):
+        p = os.path.join(d, k)
+        for _ in range(3):
+            try:
+                self._path('files' + p, p)
+                self.mails += 1
+                return
+            except FileNotFoundError:   # its flags changed or it was moved meanwhile
+                base, p = k.split(':')[0], None
+                for x in (d, os.path.join(os.path.dirname(d), 'cur')):
+                    with contextlib.suppress(OSError):
+                        for n in os.listdir(x):
+                            if n.split(':')[0] == base:
+                                p = os.path.join(x, n)
+                if not p:
+                    return
+            except OSError as e:
+                if e.errno == 28 or isinstance(e, BrokenPipeError):
+                    raise
+                if len(self.skipped) < 200:
+                    self.skipped.append('%s: %s' % (p, e.strerror))
+                return
+
+
+class Hashing:
+    """Reads exactly size bytes, with zeros when the file became shorter."""
+    def __init__(self, f, size):
+        self.f, self.left, self.sha, self.short = f, size, hashlib.sha256(), False
+
+    def read(self, n=-1):
+        n = self.left if n < 0 else min(n, self.left)
+        try:
+            b = self.f.read(n) if n else b''
+        except OSError:
+            b = b''
+        if len(b) < n:
+            self.short = True
+            b += bytes(n - len(b))
+        self.left -= n
+        self.sha.update(b)
+        return b
+
+
+# ---------------------------------------------------------------- places
+
+def target_check(t):
+    def bad(f):
+        raise Fail('bak_field', f)
+    if not t['name'] or len(t['name']) > 80 or CONTROL.search(t['name']):
+        bad('name')
+    p = t['path']
+    if '..' in re.split(r'[/\\]', p) or len(p) > 400 or CONTROL.search(p):
+        bad('path')
+    if t['kind'] == 'folder':
+        n = os.path.normpath(p)
+        if not p.startswith('/') or n == '/' or n.lstrip('/').split('/')[0] in ('proc', 'sys', 'dev', 'run', 'boot', 'etc', 'usr', 'bin', 'sbin', 'lib', 'lib64', 'tmp') or n in ('/var', '/var/lib', '/home', '/opt', '/root') \
+                or any(n == r or n.startswith(r + '/') for r in ('/var/vmail', '/var/lib/mysql', STATE)):
+            bad('path')
+        return
+    if t['kind'] not in PORTS:
+        bad('kind')
+    if re.search(r'[;"]', p) or p.startswith('-'):
+        bad('path')
+    if not re.match(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$', t['host']):
+        bad('host')
+    if not 1 <= t['port'] <= 65535:
+        bad('port')
+    if (t['user'] and not re.match(r'^[^\s:@/\\-][^\s:@/\\]{0,127}$', t['user'])) or (not t['user'] and t['kind'] in ('sftp', 'scp')):
+        bad('user')
+    if t['kind'] == 'scp' and not re.match(r'^[A-Za-z0-9._/+@%=,-]*$', p):
+        bad('path')
+    if t['kind'] == 'ftps':
+        if t['tlsCheck'] not in ('system', 'ca', 'pin', 'none'):
+            bad('tlsCheck')
+        if t['tlsCheck'] == 'ca' and '-----BEGIN CERTIFICATE-----' not in t['ca']:
+            bad('ca')
+        if t['tlsCheck'] == 'pin' and not re.match(r'^[0-9a-f]{64}$', t['pin']):
+            bad('pin')
+    if t['kind'] == 'smb':
+        if '!' in p:
+            bad('path')
+        if not re.match(r'^[^\\/:*?"<>|;\-][^\\/:*?"<>|;]{0,79}$', t['share']) or CONTROL.search(t['share']):
+            bad('share')
+        if t['domain'] and not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', t['domain']):
+            bad('domain')
+
+
+def part(n):
+    return '.' + n + '.part'
+
+
+class Folder:
+    """A directory of this server."""
+    def __init__(self, t):
+        self.dir = t['path']
+
+    def fail(self, e):
+        return Fail('bak_space' if e.errno == 28 else 'bak_folder' if e.errno in (1, 13, 30) else 'bak_transfer', e)
+
+    def open(self):
+        try:
+            os.makedirs(self.dir, 0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self.dir, prefix='.iRedMail-'):
+                pass
+        except OSError as e:
+            raise self.fail(e)
+
+    def put(self, local, name):
+        a, b = os.path.join(self.dir, part(name)), os.path.join(self.dir, name)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(a)
+            try:
+                os.link(local, a)   # the same disk, no copy is needed
+            except OSError:
+                with open(local, 'rb') as i, os.fdopen(os.open(a, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as o:
+                    shutil.copyfileobj(i, o, 1 << 20)
+                    o.flush()
+                    os.fsync(o.fileno())
+            os.replace(a, b)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                os.unlink(a)
+            raise self.fail(e)
+
+    def get(self, name, local):
+        try:
+            try:
+                os.link(os.path.join(self.dir, name), local)
+            except OSError:
+                shutil.copyfile(os.path.join(self.dir, name), local)
+        except OSError as e:
+            raise self.fail(e)
+
+    def list(self):
+        try:
+            return {e.name: e.stat().st_size for e in os.scandir(self.dir) if e.is_file(follow_symlinks=False)}
+        except OSError as e:
+            raise self.fail(e)
+
+    def remove(self, name):
+        try:
+            os.unlink(os.path.join(self.dir, name))
+        except OSError as e:
+            raise self.fail(e)
+
+    def close(self):
+        pass
+
+
+def cert_info(pem):
+    if '-----BEGIN CERTIFICATE-----' not in (pem or ''):
+        return None
+    c, o, _ = call(['openssl', 'x509', '-noout', '-subject', '-enddate', '-nameopt', 'RFC2253'], pem)
+    s, u = re.search(r'^subject=\s*(.*)$', o, re.M), re.search(r'^notAfter=(.*)$', o, re.M)
+    if c or not s or not u:
+        return None
+    return {'subject': s.group(1), 'until': iso(ssl.cert_time_to_seconds(u.group(1)))}
+
+
+class FTPS(ftplib.FTP_TLS):
+    """Data connections resume the session of the control connection, many servers insist on it."""
+    implicit = False
+    pin = None
+
+    def connect(self, host, port, timeout):
+        self.host, self.port, self.timeout = host, port, timeout
+        self.sock = socket.create_connection((host, port), timeout)
+        self.af = self.sock.family
+        if self.implicit:
+            self.sock = self.context.wrap_socket(self.sock, server_hostname=host)
+        self.file = self.sock.makefile('r', encoding=self.encoding)
+        self.welcome = self.getresp()
+
+    def ntransfercmd(self, cmd, rest=None):
+        c, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        c = self.context.wrap_socket(c, server_hostname=self.host, session=self.sock.session)
+        if self.pin and hashlib.sha256(c.getpeercert(True)).hexdigest() != self.pin:
+            c.close()
+            raise Fail('bak_pin')
+        return c, size
+
+
+class Ftp:
+    def __init__(self, t):
+        self.t, self.c, self.seen = t, None, None
+        self.tls = t['kind'] == 'ftps'
+
+    def context(self, check=True):
+        t = self.t
+        x = ssl.create_default_context(cadata=t['ca'] if t['tlsCheck'] == 'ca' else None)
+        x.minimum_version = ssl.TLSVersion.TLSv1_2
+        if not check or t['tlsCheck'] in ('pin', 'none'):
+            x.check_hostname, x.verify_mode = False, ssl.CERT_NONE
+        if t.get('clientCert') and t.get('clientKey'):
+            with tempfile.NamedTemporaryFile('w') as f:
+                f.write(t['clientCert'] + '\n' + t['clientKey'])
+                f.flush()
+                try:
+                    x.load_cert_chain(f.name)
+                except (ssl.SSLError, OSError) as e:
+                    raise Fail('bak_client_cert', e)
+        return x
+
+    def connect(self, check=True):
+        t = self.t
+        if self.tls:
+            c = FTPS(context=self.context(check))
+            c.implicit = t['implicit']
+        else:
+            c = ftplib.FTP()
+        c.encoding = 'utf-8'
+        try:
+            c.connect(t['host'], t['port'], 60)
+        except ssl.SSLError:
+            raise
+        except (OSError, EOFError) as e:
+            raise Fail('bak_connect', e)
+        if self.tls and not t['implicit']:
+            c.auth()
+        if self.tls:
+            self.seen = c.sock.getpeercert(True)
+        return c
+
+    def open(self):
+        t = self.t
+        try:
+            try:
+                self.c = self.connect()
+            except ssl.SSLCertVerificationError as e:
+                with contextlib.suppress(Exception):   # only to show what the server has
+                    self.connect(False).close()
+                raise Fail('bak_cert', e.verify_message or e)
+            except ssl.SSLError as e:
+                raise Fail('bak_client_cert' if 'CERTIFICATE' in str(e).upper() else 'bak_connect', e)
+            if self.tls and t['tlsCheck'] == 'pin':
+                have = hashlib.sha256(self.seen).hexdigest()
+                if have != t['pin']:
+                    raise Fail('bak_pin', have)
+                self.c.pin = t['pin']
+            try:
+                ftplib.FTP.login(self.c, t['user'] or 'anonymous', t.get('password') or '')
+            except ftplib.error_perm as e:
+                raise Fail('bak_login', e)
+            if self.tls:
+                self.c.prot_p()
+            self.c.set_pasv(bool(t['passive']))
+            self.c.voidcmd('TYPE I')
+            if t['path'].startswith('/'):
+                self.c.cwd('/')
+            for p in filter(None, t['path'].split('/')):
+                try:
+                    self.c.cwd(p)
+                except ftplib.error_perm:
+                    try:
+                        self.c.mkd(p)
+                        self.c.cwd(p)
+                    except ftplib.error_perm as e:
+                        raise Fail('bak_folder_there', e)
+        except (ftplib.Error, OSError, EOFError) as e:
+            raise Fail('bak_transfer', e)
+
+    def data(self, cmd, use):
+        try:
+            self.c.voidcmd('TYPE I')
+            d = self.c.transfercmd(cmd)
+            try:
+                d.settimeout(120)
+                use(d)
+                if self.tls:
+                    d.settimeout(10)
+                    with contextlib.suppress(OSError, ssl.SSLError, ValueError):
+                        d.unwrap()
+            finally:
+                d.close()
+            self.c.voidresp()
+        except (ftplib.Error, OSError, EOFError) as e:
+            raise Fail('bak_transfer', e)
+
+    def put(self, local, name):
+        def use(d):
+            with open(local, 'rb') as f:
+                while True:
+                    b = f.read(1 << 17)
+                    if not b:
+                        return
+                    d.sendall(b)
+        try:
+            self.data('STOR ' + part(name), use)
+            with contextlib.suppress(ftplib.error_perm):
+                self.c.delete(name)
+            self.c.rename(part(name), name)
+        except (Fail, ftplib.Error, OSError, EOFError) as e:
+            with contextlib.suppress(Exception):
+                self.c.delete(part(name))
+            raise e if isinstance(e, Fail) else Fail('bak_transfer', e)
+
+    def get(self, name, local):
+        def use(d):
+            with open(local, 'wb') as f:
+                while True:
+                    b = d.recv(1 << 17)
+                    if not b:
+                        return
+                    f.write(b)
+        self.data('RETR ' + name, use)
+
+    def text(self, cmd):
+        out = []
+
+        def use(d):
+            while True:
+                b = d.recv(1 << 16)
+                if not b:
+                    return
+                out.append(b)
+        self.data(cmd, use)
+        return b''.join(out).decode('utf-8', 'surrogateescape').splitlines()
+
+    def list(self):
+        out = {}
+        try:
+            for l in self.text('MLSD'):
+                facts, _, name = l.partition(' ')
+                f = dict(x.split('=', 1) for x in facts.lower().split(';') if '=' in x)
+                if f.get('type') == 'file':
+                    out[name] = int(f.get('size') or 0)
+            return out
+        except Fail as e:
+            if not re.search(r'\b50\d\b', e.detail):
+                raise
+        try:
+            names = self.text('NLST')
+        except Fail as e:
+            if re.search(r'\b(550|450)\b', e.detail):   # nothing there
+                return out
+            raise
+        for n in names:
+            n = os.path.basename(n.strip())
+            with contextlib.suppress(ftplib.error_perm):   # a directory
+                out[n] = self.c.size(n) or 0
+        return out
+
+    def remove(self, name):
+        try:
+            self.c.delete(name)
+        except (ftplib.Error, OSError, EOFError) as e:
+            raise Fail('bak_transfer', e)
+
+    def close(self):
+        if self.c:
+            with contextlib.suppress(Exception):
+                self.c.sock.settimeout(5)
+                self.c.quit()
+            with contextlib.suppress(Exception):
+                self.c.close()
+
+
+KEY_TYPES = {'ssh-ed25519': 'ssh-ed25519', 'ssh-rsa': 'rsa-sha2-512,rsa-sha2-256'}
+
+
+def key_text(line):
+    """Describes a key in the way of ssh-keygen -l."""
+    p = (line or '').split()
+    if len(p) < 2:
+        return ''
+    try:
+        h = base64.b64encode(hashlib.sha256(base64.b64decode(p[1], validate=True)).digest()).decode().rstrip('=')
+    except (binascii.Error, ValueError):
+        return ''
+    return 'SHA256:%s (%s)' % (h, 'ECDSA' if p[0].startswith('ecdsa') else p[0].replace('ssh-', '').upper())
+
+
+def scan_key(host, port):
+    c, o, e = call(['ssh-keyscan', '-T', '15', '-p', str(port), '-t', 'ed25519,ecdsa,rsa', host], timeout=60)
+    keys = [' '.join(l.split()[1:3]) for l in o.splitlines() if l and not l.startswith('#')]
+    keys.sort(key=lambda k: (0 if 'ed25519' in k else 1 if 'ecdsa' in k else 2))
+    if not keys:
+        raise Fail('bak_connect', '\n'.join(l for l in e.splitlines() if not l.startswith('#')))
+    return keys[0]
+
+
+class Secrets:
+    """Files with passwords and keys for ssh, only while they are used."""
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix='ssh-', dir=STATE)
+
+    def put(self, name, text):
+        p = os.path.join(self.dir, name)
+        write_file(p, text)
+        return p
+
+    def env(self):
+        return {'SSH_ASKPASS': os.path.realpath(__file__), 'SSH_ASKPASS_REQUIRE': 'force', 'DISPLAY': ':0', 'GLUI_ASKPASS': self.dir}
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class Ssh:
+    def __init__(self, t):
+        self.t, self.s = t, None
+
+    def sign_in(self):
+        t = self.t
+        if not t.get('hostKey'):
+            raise Fail('bak_no_host_key')
+        if not t.get('key') and not t.get('password'):
+            raise Fail('bak_no_login')
+        kind = t['hostKey'].split()[0]
+        self.s = Secrets()
+        o = {'UserKnownHostsFile': self.s.put('known', 'glui-place %s\n' % t['hostKey']), 'GlobalKnownHostsFile': '/dev/null', 'HostKeyAlias': 'glui-place', 'StrictHostKeyChecking': 'yes',
+             'CheckHostIP': 'no', 'UpdateHostKeys': 'no', 'HostKeyAlgorithms': KEY_TYPES.get(kind, kind), 'IdentitiesOnly': 'yes', 'IdentityAgent': 'none', 'ConnectTimeout': '20', 'ServerAliveInterval': '15',
+             'ServerAliveCountMax': '8', 'NumberOfPasswordPrompts': '1', 'BatchMode': 'no', 'LogLevel': 'ERROR', 'ForwardAgent': 'no', 'ClearAllForwardings': 'yes', 'PermitLocalCommand': 'no',
+             'ControlMaster': 'auto', 'ControlPath': self.s.dir + '/c', 'ControlPersist': '60'}
+        auth = []
+        if t.get('key'):
+            o['IdentityFile'] = self.s.put('key', t['key'])
+            if t.get('sshCert'):
+                o['CertificateFile'] = self.s.put('key-cert.pub', t['sshCert'] + '\n')
+            auth.append('publickey')
+            self.s.put('phrase', t.get('keyPass') or '')
+        else:
+            o['IdentityFile'] = '/dev/null'
+        if t.get('password'):
+            self.s.put('password', t['password'])
+            auth += ['keyboard-interactive', 'password']
+        o['PreferredAuthentications'] = ','.join(auth)
+        self.opt = ['-F', '/dev/null'] + [x for k, v in o.items() for x in ('-o', '%s=%s' % (k, v))]
+        host = t['host']
+        self.at = '%s@%s' % (t['user'], host)
+        self.at6 = '%s@%s' % (t['user'], '[%s]' % host if ':' in host else host)
+
+    def cmd(self, args, data=None, timeout=12 * 3600):
+        c, o, e = call(args, data, timeout, self.s.env())
+        if c:
+            self.explain(e or o, c)
+        return o
+
+    def explain(self, e, code=1):
+        e = '\n'.join(l for l in e.splitlines() if l.strip() and not re.match(r'^(sftp> |@+|Warning: Permanently)', l))[-900:]
+        if 'Host key verification failed' in e or 'IDENTIFICATION HAS CHANGED' in e or 'no matching host key type' in e:
+            seen = ''
+            with contextlib.suppress(Exception):
+                seen = key_text(scan_key(self.t['host'], self.t['port']))
+            raise Fail('bak_host_key', seen)
+        if 'incorrect passphrase' in e:
+            raise Fail('bak_key_locked')
+        if 'Permission denied (' in e or 'Too many authentication failures' in e:
+            raise Fail('bak_login', e)
+        if re.search(r'Connection (refused|timed out|reset|closed)|No route to host|Could not resolve|Network is unreachable|banner exchange', e):
+            raise Fail('bak_connect', e)
+        raise Fail('bak_transfer', e or 'exit %d' % code)
+
+    def close(self):
+        if self.s:
+            if hasattr(self, 'opt'):
+                with contextlib.suppress(Exception):
+                    call(['ssh', *self.opt, '-p', str(self.t['port']), '-O', 'exit', self.at], timeout=10)
+            self.s.close()
+
+
+class Sftp(Ssh):
+    def q(self, p):
+        return '"' + p.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+    def batch(self, *lines):
+        return self.cmd(['sftp', *self.opt, '-P', str(self.t['port']), '-b', '-', self.at6], '\n'.join(lines) + '\n')
+
+    def cd(self):
+        return ['cd ' + self.q(self.t['path'])] if self.t['path'] else []
+
+    def open(self):
+        self.sign_in()
+        self.batch('pwd')
+        at, mk = ('/' if self.t['path'].startswith('/') else ''), []
+        for p in filter(None, self.t['path'].split('/')):
+            at += p
+            mk.append('-mkdir ' + self.q(at))
+            at += '/'
+        try:
+            self.batch(*mk, *self.cd(), 'pwd')
+        except Fail as e:
+            raise Fail('bak_folder_there', e.detail) if e.code == 'bak_transfer' else e
+
+    def put(self, local, name):
+        try:
+            self.batch(*self.cd(), 'put %s %s' % (self.q(local), self.q(part(name))))
+            try:
+                self.batch(*self.cd(), 'rename %s %s' % (self.q(part(name)), self.q(name)))
+            except Fail:   # not every server replaces a file
+                self.batch(*self.cd(), '-rm ' + self.q(name), 'rename %s %s' % (self.q(part(name)), self.q(name)))
+        except Fail:
+            with contextlib.suppress(Fail):
+                self.batch(*self.cd(), '-rm ' + self.q(part(name)))
+            raise
+
+    def get(self, name, local):
+        self.batch(*self.cd(), 'get %s %s' % (self.q(name), self.q(local)))
+
+    def list(self):
+        return parse_ls(self.batch(*self.cd(), 'ls -ln'))
+
+    def remove(self, name):
+        self.batch(*self.cd(), 'rm ' + self.q(name))
+
+
+def parse_ls(text):
+    out = {}
+    for l in text.splitlines():
+        p = l.split(None, 8)
+        if len(p) == 9 and p[0].startswith('-') and p[4].isdigit():
+            out[p[8]] = int(p[4])
+    return out
+
+
+class Scp(Ssh):
+    """Needs a shell on the server. The directory and the names hold only harmless characters, see target_check."""
+    legacy = ['-O']
+
+    def path(self, name=''):
+        return "'%s'" % os.path.join(self.t['path'] or '.', name)
+
+    def ssh(self, command):
+        return self.cmd(['ssh', *self.opt, '-p', str(self.t['port']), self.at, command])
+
+    def scp(self, a, b):
+        def go():
+            self.cmd(['scp', *self.legacy, '-q', *self.opt, '-P', str(self.t['port']), a, b])
+        try:
+            go()
+        except Fail as e:
+            if not self.legacy or not re.search(r'(unknown|illegal|invalid) option', e.detail):
+                raise
+            self.legacy = []
+            go()
+
+    def open(self):
+        self.sign_in()
+        self.ssh('true')
+        try:
+            self.ssh('mkdir -p %s && test -w %s' % (self.path(), self.path()))
+        except Fail as e:
+            raise Fail('bak_folder_there', e.detail) if e.code == 'bak_transfer' else e
+
+    def far(self, name):
+        return '%s:%s' % (self.at6, os.path.join(self.t['path'] or '.', name))
+
+    def put(self, local, name):
+        try:
+            self.scp(local, self.far(part(name)))
+            self.ssh('mv -f %s %s' % (self.path(part(name)), self.path(name)))
+        except Fail:
+            with contextlib.suppress(Fail):
+                self.ssh('rm -f ' + self.path(part(name)))
+            raise
+
+    def get(self, name, local):
+        self.scp(self.far(name), local)
+
+    def list(self):
+        return parse_ls(self.ssh('LC_ALL=C ls -ln ' + self.path()))
+
+    def remove(self, name):
+        self.ssh('rm ' + self.path(name))
+
+
+class Smb:
+    """A Windows share through smbclient."""
+    def __init__(self, t):
+        self.t, self.dir = t, None
+
+    def open(self):
+        t = self.t
+        self.dir = tempfile.mkdtemp(prefix='smb-', dir=STATE)
+        # The password goes through a private file, never through the command line.
+        write_file(self.dir + '/login', 'username = %s\npassword = %s\n%s' % (t['user'] or 'guest', t.get('password') or '', 'domain = %s\n' % t['domain'] if t['domain'] else ''))
+        self.args = ['smbclient', '//%s/%s' % (t['host'], t['share']), '-A', self.dir + '/login', '-p', str(t['port']), '--option=client min protocol=SMB2', '-t', '60']
+        if t['smbEncrypt']:
+            self.args.append('--client-protection=encrypt')
+        self.sub = t['path'].replace('/', '\\').strip('\\')
+        at, mk = '', []
+        for p in filter(None, self.sub.split('\\')):
+            at = (at + '\\' + p).lstrip('\\')
+            mk.append('mkdir "%s"' % at)
+        self.run(mk + [self.cd(), 'ls'], 'NT_STATUS_OBJECT_NAME_COLLISION')
+
+    def cd(self):
+        return 'cd "\\%s"' % self.sub
+
+    def run(self, cmds, *ignore):
+        c, o, e = call(self.args + ['-c', '; '.join(cmds)], timeout=12 * 3600, env={'HOME': self.dir}, cwd=self.dir)
+        text = o + '\n' + e
+        if 'Could not determine network interfaces' in text and '--option=interfaces=127.0.0.1/8' not in self.args:
+            self.args.append('--option=interfaces=127.0.0.1/8')
+            return self.run(cmds, *ignore)
+        bad = [l.strip() for l in text.splitlines() if 'NT_STATUS_' in l and not any(i in l for i in ignore)]
+        if not bad and (c == 0 or (ignore and 'NT_STATUS_' in text)):
+            return text
+        why = ' / '.join(bad) or text.strip()[-300:]
+        for k, code in (('NT_STATUS_LOGON_FAILURE', 'bak_login'), ('NT_STATUS_BAD_NETWORK_NAME', 'bak_share'), ('NT_STATUS_ACCESS_DENIED', 'bak_folder_there'), ('NT_STATUS_DISK_FULL', 'bak_folder_there'),
+                        ('NT_STATUS_CONNECTION_REFUSED', 'bak_connect'), ('NT_STATUS_IO_TIMEOUT', 'bak_connect'), ('NT_STATUS_HOST_UNREACHABLE', 'bak_connect'), ('NT_STATUS_UNSUCCESSFUL', 'bak_connect'), ('NT_STATUS_NOT_FOUND', 'bak_connect')):
+            if k in why:
+                raise Fail(code, why)
+        raise Fail('bak_transfer', why)
+
+    def put(self, local, name):
+        self.run([self.cd(), 'put "%s" "%s"' % (local, part(name)), 'del "%s"' % name, 'rename "%s" "%s"' % (part(name), name)], 'NT_STATUS_NO_SUCH_FILE', 'NT_STATUS_OBJECT_NAME_NOT_FOUND')
+
+    def get(self, name, local):
+        self.run([self.cd(), 'get "%s" "%s"' % (name, local)])
+
+    def list(self):
+        out = {}
+        for l in self.run([self.cd(), 'ls']).splitlines():
+            m = re.match(r'^  (\S+)\s+([A-Z]*)\s+(\d+)  \w{3} \w{3}\s', l)
+            if m and 'D' not in m.group(2):
+                out[m.group(1)] = int(m.group(3))
+        return out
+
+    def remove(self, name):
+        self.run([self.cd(), 'del "%s"' % name])
+
+    def close(self):
+        if self.dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+KINDS = {'folder': Folder, 'ftp': Ftp, 'ftps': Ftp, 'sftp': Sftp, 'scp': Scp, 'smb': Smb}
+
+
+@contextlib.contextmanager
+def place(t):
+    target_check(t)   # not only when it is saved
+    p = KINDS[t['kind']](t)
+    try:
+        p.open()
+        yield p
+    finally:
+        p.close()
+
+
+def try_place(t):
+    """Signs in, writes a small file, finds it in the list, reads it and removes it again."""
+    began, steps, out = time.time(), [], {}
+    if t['kind'] in ('sftp', 'scp') and not t.get('hostKey'):
+        try:
+            return {'hostKey': key_text(scan_key(t['host'], t['port']))}
+        except Fail as e:
+            return {'error': e.code, 'detail': e.detail}
+    p = None
+    work = tempfile.mkdtemp(prefix='work-', dir=STATE)
+    try:
+        target_check(t)
+        p = KINDS[t['kind']](t)
+        p.open()
+        steps.append('open')
+        name, text = 'iRedMail-test-%s.txt' % secrets.token_hex(4), b'iRedMail backup tries this place. The file is removed at once.\n'
+        write_file(work + '/a', text)
+        p.put(work + '/a', name)
+        steps.append('write')
+        if p.list().get(name) != len(text):
+            raise Fail('bak_not_there')
+        steps.append('list')
+        p.get(name, work + '/b')
+        if open(work + '/b', 'rb').read() != text:
+            raise Fail('bak_transfer', 'the file differs')
+        steps.append('read')
+        p.remove(name)
+        steps.append('remove')
+        out['ok'] = True
+    except Exception as e:
+        out['error'], out['detail'] = code_of(e)
+    finally:
+        if p:
+            if getattr(p, 'seen', None):
+                pem = ssl.DER_cert_to_PEM_cert(p.seen)
+                out['pin'], out['cert'] = hashlib.sha256(p.seen).hexdigest(), cert_info(pem)
+            p.close()
+        shutil.rmtree(work, ignore_errors=True)
+    out['steps'], out['seconds'] = steps, int(time.time() - began)
+    return out
+
+
+def outdated(there, sent, keep, days, now=None):
+    """Backups of this server to be removed. The one just sent and the newest one always stay."""
+    now, mine = now or time.time(), []
+    for n in there:
+        h, at = name_parts(n)
+        if h == host_name():
+            mine.append((0 if at > now + 86400 else at, n))
+    mine.sort(reverse=True)
+    return [n for i, (at, n) in enumerate(mine) if i > 0 and n != sent and (i >= keep or (days > 0 and now - at > days * 86400))]
+
+
+# ---------------------------------------------------------------- the plan
+
+def plan_time(p, now, step):
+    """The last planned time (step -1) or the next one (step 1)."""
+    if p.get('every') not in ('day', 'week'):
+        return None
+    h, m = map(int, p['time'].split(':'))
+    d = datetime.fromtimestamp(now)
+    for i in range(9):
+        x = d + timedelta(days=step * i)
+        x = x.replace(hour=h, minute=m, second=0, microsecond=0)
+        if (p['every'] == 'day' or (x.weekday() + 1) % 7 == p['day']) and (x <= d if step < 0 else x > d):
+            return x.timestamp()
+    return None
+
+
+# ---------------------------------------------------------------- the work
+
+class Backups:
+    def __init__(self):
+        os.makedirs(STATE, 0o711, exist_ok=True)
+        os.chmod(STATE, 0o711)   # nginx reads only the prepared encrypted files, see downloads
+        os.makedirs(BEFORE, 0o700, exist_ok=True)
+        self.state, self.mu, self.job = State(), threading.RLock(), {'id': 0, 'kind': '', 'running': False, 'step': '', 'done': 0, 'whole': 0, 'ok': False}
+        self.lockf = None
+
+    # one work at a time
+    def step(self, done, whole, step, what=''):
+        with self.mu:
+            self.job.update(done=done, whole=whole, step=step, what=what)
+        log('backup: %s %s' % (step, what))
+
+    def tell(self, what):
+        with self.mu:
+            self.job['what'] = what
+
+    def take(self):
+        f = open(STATE + '/lock', 'w')
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            raise Fail('bak_busy')
+        return f
+
+    def start(self, kind, work):
+        f = self.take()
+        with self.mu:
+            self.job = {'id': int(time.time() * 1000), 'kind': kind, 'running': True, 'step': '', 'done': 0, 'whole': 0, 'ok': False}
+
+        def go():
+            err = None
+            try:
+                work()
+            except Exception as e:
+                err = code_of(e)
+                log('backup: %s %s' % err)
+                if err[0] == 'internal':
+                    traceback.print_exc()
+            f.close()
+            with self.mu:
+                self.job.update(running=False, ok=err is None)
+                if err:
+                    self.job['error'], self.job['detail'] = err
+            self.flag()
+        threading.Thread(target=go, daemon=True).start()
+
+    @contextlib.contextmanager
+    def work_dir(self):
+        d = tempfile.mkdtemp(prefix='work-', dir=STATE)
+        try:
+            yield d
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def problem(self):
+        d = self.state.d
+        return bool(d['runs'] and not run_ok(d['runs'][0])) or bool(d['trials'] and not d['trials'][0]['ok'])
+
+    def flag(self):
+        with contextlib.suppress(OSError):
+            if self.problem():
+                write_file(RUN + '/problem', '1', 0o644)
+            else:
+                os.unlink(RUN + '/problem')
+
+    # making a backup
+    def info(self):
+        host, now, db = host_name(), time.time(), vmail_db()
+        one = lambda q: int((sql_try(q % db) or [['0']])[0][0])
+        return {'app': 'iRedMail', 'format': 1, 'version': app_version(), 'made': iso(now), 'madeText': time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(now)), 'host': host, 'fqdn': socket.gethostname(),
+                'iredmail': first_line('/etc/iredmail-release').rstrip('.'), 'os': first_line('/etc/redhat-release'), 'kernel': os.uname().release, 'arch': os.uname().machine,
+                'file': 'iRedMail-backup-%s-%s.tar.gz.enc' % (host, time.strftime('%Y%m%d-%H%M%S', time.localtime(now))), 'iter': ITER,
+                'domains': one("SELECT COUNT(*) FROM `%s`.domain"), 'mailboxes': one("SELECT COUNT(*) FROM `%s`.mailbox"),
+                'admins': one("SELECT COUNT(DISTINCT username) FROM `%s`.domain_admins WHERE domain='ALL' AND active=1") + one("SELECT COUNT(*) FROM `%s`.mailbox WHERE isglobaladmin=1 AND active=1"),
+                'units': units_running()}
+
+    def dump(self, work, only=None):
+        """All databases, each into its own file, and the database users with their rights."""
+        tool = shutil.which('mariadb-dump') or shutil.which('mysqldump')
+        if not tool:
+            raise Fail('bak_tool', 'mariadb')
+        base = [tool, '--default-character-set=utf8mb4', '--max-allowed-packet=1G']
+        out = {}
+
+        def one(name, args, path):
+            with gzip.open(path, 'wb', 1) as z:
+                p = subprocess.Popen(base + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, LC_ALL='C'))
+                err = []
+                r = threading.Thread(target=lambda: err.append(p.stderr.read()))
+                r.start()
+                shutil.copyfileobj(p.stdout, z, 1 << 18)
+                r.join()
+                if p.wait():
+                    raise Fail('bak_database', '%s: %s' % (name, err[0].decode('utf-8', 'replace')))
+        for n in databases():
+            self.tell(n)
+            t = sql("SELECT COUNT(*) FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema='%s'" % n.replace("'", "''"))
+            f = quote(n, safe='') + '.sql.gz'
+            one(n, ['--single-transaction', '--quick', '--routines', '--events', '--triggers', '--hex-blob', '--add-drop-database', '--databases', n], os.path.join(work, f))
+            out[n] = {'file': f, 'tables': int(t[0][0])}
+        self.tell('users')
+        with gzip.open(os.path.join(work, '_users.sql.gz'), 'wb') as z:
+            z.write(db_users(False).encode('utf-8'))
+        with gzip.open(os.path.join(work, '_root.sql.gz'), 'wb') as z:
+            z.write(db_users(True).encode('utf-8'))
+        return out
+
+    def build(self, to, password, mail=True, logs=False, step=lambda n, name: None):
+        """Makes a backup in the directory to, gives (info, path, sha256)."""
+        if not password:
+            raise Fail('bak_no_password')
+        d = self.state.d
+        info = self.info()
+        with self.work_dir() as work:
+            step(1, 'database')
+            info['databases'] = self.dump(work)
+            step(2, 'pack')
+            roots = mail_roots()
+            info['mailroots'], info['mail'] = roots, mail
+            path = os.path.join(to, '.' + info['file'] + '.part')
+            if free_space(to) < SPARE * 2:
+                raise Fail('bak_space', to)
+            lock = Locker(path, password)
+            try:
+                z = gzip.GzipFile(fileobj=lock, mode='wb', compresslevel=1, mtime=0, filename='')
+                with tarfile.open(fileobj=z, mode='w|', format=tarfile.PAX_FORMAT, encoding='utf-8', errors='surrogateescape', bufsize=1 << 18) as t:
+                    p = Packer(t, self.tell)
+                    p.data('RESTORE.md', guide(info))
+                    p.data('greylist-ui-backup', open(os.path.realpath(__file__), 'rb').read(), 0o755)
+                    p.data('info.json', json.dumps(info, indent=1))
+                    p.data('state.json', json.dumps(d))
+                    _, pk, _ = call(['rpm', '-qa', '--qf', '%{NAME}\\n'])
+                    p.data('system/packages.txt', '\n'.join(sorted({x for x in pk.split() if not x.startswith(('kernel', 'gpg-pubkey'))})) + '\n')
+                    p.data('system/packages-versions.txt', call(['rpm', '-qa'])[1])
+                    p.data('system/disks.txt', call(['df', '-hT'])[1] + '\n' + call(['ip', 'addr'])[1])
+                    for n in ('passwd', 'group', 'shadow', 'gshadow'):
+                        p.path('system/' + n, '/etc/' + n, True)
+                    for n in ('_users.sql.gz', '_root.sql.gz'):
+                        p.path('databases/' + n, os.path.join(work, n), True)
+                    for x in info['databases'].values():
+                        p.path('databases/' + x['file'], os.path.join(work, x['file']), True)
+                    places = {os.path.normpath(x['path']) for x in d['targets'] if x['kind'] == 'folder'}
+                    mounts = foreign_mounts()
+                    skip = SKIP | places | set(roots) | {os.path.realpath(x) for x in places}
+                    more = [x for x in d['settings']['extra'] if os.path.isdir(x)]
+                    if logs:
+                        more.append('/var/log')
+                    done = []
+                    for r in ROOTS + more:
+                        if os.path.isdir(r) and not os.path.islink(r) and not any(r == x or r.startswith(x + '/') for x in done):
+                            p.tree(r, skip | (set() if r in ROOTS else set(ROOTS)), mounts)
+                            done.append(r)
+                    for x in not_packaged():
+                        p.path('files' + x, x)
+                    if mail:
+                        for r in roots:
+                            p.tree(r, SKIP | places | (set() if logs else {r + '/backup'}), mounts, roots)
+                    end = {k: info[k] for k in ('app', 'file', 'made', 'host')}
+                    end.update(files=p.files, bytes=p.bytes, messages=p.mails, skipped=p.skipped, digest=p.digest.hexdigest())
+                    b = json.dumps(end, indent=1).encode()
+                    i = tarfile.TarInfo(TOP + 'manifest.json')
+                    i.size, i.mode, i.mtime = len(b), 0o600, int(time.time())
+                    t.addfile(i, io.BytesIO(b))
+                z.close()
+                lock.close()
+                info.update(end)
+                os.replace(path, os.path.join(to, info['file']))
+                return info, os.path.join(to, info['file']), lock.sha.hexdigest(), lock.size
+            except BaseException:
+                lock.abort()
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+                raise
+
+    def run(self, by, planned=False, ids=()):
+        d = self.state.d
+        r = {'time': iso(), 'by': by, 'planned': planned, 'targets': []}
+        try:
+            to = [t for t in d['targets'] if (t['id'] in ids if ids else t['enabled'])]
+            if not to:
+                raise Fail('bak_nowhere')
+            whole = 2 + len(to)
+            with self.work_dir() as work:
+                # The file is built where there is the most room: here, or in a folder where it goes anyway.
+                where = [work]
+                for t in to:
+                    if t['kind'] == 'folder':
+                        with contextlib.suppress(OSError):
+                            os.makedirs(t['path'], 0o700, exist_ok=True)
+                            where.append(tempfile.mkdtemp(prefix='.work-', dir=t['path']))
+                try:
+                    best = max(where, key=free_space)
+                    info, path, sha, size = self.build(best, d['password'], True, d['settings']['logs'], lambda n, s: self.step(n, whole, s))
+                    r.update(file=info['file'], size=size, messages=info['messages'], skipped=len(info['skipped']))
+                    write_file(work + '/sum', '%s  %s\n' % (sha, info['file']))
+                    write_file(work + '/guide', guide(info))
+                    side = [(path, info['file']), (work + '/sum', info['file'] + '.sha256'), (work + '/guide', guide_name(info['file']))]
+                    for i, t in enumerate(to):
+                        self.step(3 + i, whole, 'send', t['name'])
+                        began, x, last = time.time(), {'name': t['name']}, {'time': iso(), 'size': size}
+                        try:
+                            self.send(t, side, size, x)
+                        except Exception as e:
+                            x['error'], x['detail'] = last['error'], last['detail'] = code_of(e)
+                            log('backup to %s: %s' % (t['name'], e))
+                        x['seconds'] = int(time.time() - began)
+                        with self.state.lock:
+                            with contextlib.suppress(Fail):
+                                self.state.target(t['id'])['last'] = last
+                        r['targets'].append(x)
+                finally:
+                    for w in where[1:]:
+                        shutil.rmtree(w, ignore_errors=True)
+        except Exception as e:
+            r['error'], r['detail'] = code_of(e)
+            self.state.add('runs', r)
+            raise
+        self.state.add('runs', r)
+        if not run_ok(r):
+            raise Fail('bak_not_everywhere')
+        return r
+
+    def send(self, t, side, size, x):
+        s, name = self.state.d['settings'], side[0][1]
+        with place(t) as p:
+            for local, n in side:
+                p.put(local, n)
+            there = p.list()
+            if there.get(name) != size:
+                raise Fail('bak_not_there')
+            # The backup is safe, old ones can go. A failure here does not make the backup a bad one.
+            for n in outdated(there, name, s['keep'], s['keepDays']):
+                try:
+                    p.remove(n)
+                except Fail as e:
+                    x['old'] = e.detail
+                    break
+                x.setdefault('removed', []).append(n)
+                for c in companions(n):
+                    if c in there:
+                        with contextlib.suppress(Fail):
+                            p.remove(c)
+
+    def planned(self, by='plan', ids=()):
+        self.run(by, by == 'plan', ids)
+        if self.state.d['settings']['verify'] == 'after' and not ids:
+            self.trial(by)
+
+    def due(self, now):
+        d = self.state.d
+        s = d['settings']
+        at = plan_time(s['plan'], now, -1)
+        if at is None:
+            return None
+        if at > s['plan'].get('since', 0) and not any(r['planned'] and from_iso(r['time']) >= at for r in d['runs']):
+            t = d['tries'] if d['tries'].get('at') == at else {'at': at, 'n': 0}   # an interrupted one is made again, at most three times
+            if t['n'] >= 3:
+                return None
+            t['n'] += 1
+            with self.state.lock:
+                d['tries'] = t
+                self.state.save()
+            return 'run'
+        if s['verify'] == 'week' and any(run_ok(r) for r in d['runs']) and (not d['trials'] or now - from_iso(d['trials'][0]['time']) > 7 * 86400 - 3600):
+            return 'check'
+        return None
+
+    def tidy(self, first=False):
+        """Removes files prepared for a download an hour ago, and what an interrupted work has left behind."""
+        if first:
+            with contextlib.suppress(Fail):
+                f = self.take()
+                spots = [STATE] + [t['path'] for t in self.state.d['targets'] if t['kind'] == 'folder']
+                for s in spots:
+                    with contextlib.suppress(OSError):
+                        for n in os.listdir(s):
+                            if re.match(r'^(work|ssh|smb)-\w+$', n) and s == STATE or re.match(r'^\.work-\w+$', n) and s != STATE:
+                                shutil.rmtree(os.path.join(s, n), ignore_errors=True)
+                f.close()
+        with contextlib.suppress(OSError):
+            for n in os.listdir(FILES):
+                p, age = os.path.join(FILES, n), 0
+                with contextlib.suppress(OSError):
+                    age = time.time() - max([os.stat(p).st_mtime] + [e.stat().st_mtime for e in os.scandir(p)])
+                if age > 12 * 3600 or (age > 3600 and self.job.get('token') != n and not self.job['running']):
+                    shutil.rmtree(p, ignore_errors=True)
+
+    # downloads and uploads
+    def new_file(self):
+        token = secrets.token_hex(16)
+        d = os.path.join(FILES, token)
+        g = web_user()[1]
+        for x in (FILES, d):
+            os.makedirs(x, exist_ok=True)
+            os.chown(x, 0, g)
+            os.chmod(x, 0o710)
+        return token, d
+
+    def file(self, token):
+        if re.match(r'^[0-9a-f]{32}$', str(token)):
+            with contextlib.suppress(OSError):
+                n = os.listdir(os.path.join(FILES, token))
+                if len(n) == 1:
+                    return os.path.join(FILES, token, n[0])
+        raise Fail('bak_file_gone')
+
+    def offer(self, get):
+        token, d = self.new_file()
+        try:
+            name = get(d)
+            os.chown(os.path.join(d, name), 0, web_user()[1])
+            os.chmod(os.path.join(d, name), 0o640)
+        except BaseException:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        with self.mu:
+            self.job.update(file=name, token=token)
+
+    # trying a backup without restoring it
+    def fetch(self, tid, name, to):
+        d = self.state.d
+        t = self.state.target(tid) if tid else next((x for x in d['targets'] if x['enabled']), None)
+        if not t:
+            raise Fail('bak_nowhere')
+        with place(t) as p:
+            there = p.list()
+            if name:
+                best = name if name in there and name_parts(name)[0] else None
+            else:
+                mine = [(name_parts(n)[1], n) for n in there if name_parts(n)[0] == host_name()]
+                best = max(mine)[1] if mine else None
+            if not best:
+                raise Fail('bak_none_there')
+            if free_space(to) < there[best] + SPARE:
+                raise Fail('bak_space', to)
+            p.get(best, os.path.join(to, best))
+            if os.path.getsize(os.path.join(to, best)) != there[best]:
+                raise Fail('bak_transfer', 'the file is not complete')
+        if t['kind'] == 'folder' and os.stat(os.path.join(to, best)).st_nlink > 1:   # its rights will change, the original must not
+            os.rename(os.path.join(to, best), os.path.join(to, best + '.a'))
+            shutil.copyfile(os.path.join(to, best + '.a'), os.path.join(to, best))
+            os.unlink(os.path.join(to, best + '.a'))
+        return t, best
+
+    def trial(self, by, tid='', name=''):
+        r = {'time': iso(), 'by': by, 'file': name, 'target': '', 'checks': []}
+        with contextlib.suppress(Fail, StopIteration):
+            r['target'] = (self.state.target(tid) if tid else next(x for x in self.state.d['targets'] if x['enabled']))['name']
+        with self.work_dir() as work:
+            self.step(1, 3, 'fetch')
+            try:
+                _, r['file'] = self.fetch(tid, name, work)
+            except Exception as e:
+                c, det = code_of(e)
+                r['checks'] = [{'what': 'fetch', 'ok': False, 'detail': ('%s %s' % (c, det)).strip()}]
+            else:
+                self.step(2, 3, 'check', r['file'])
+                r['checks'] = self.checks(os.path.join(work, r['file']), work)
+        r['ok'] = all(c['ok'] for c in r['checks'])
+        self.step(3, 3, 'done')
+        self.state.add('trials', r)
+        if not r['ok']:
+            raise Fail('bak_check')
+
+    def checks(self, path, work):
+        out = []
+
+        def add(what, bad, detail=''):
+            out.append({'what': what, 'ok': not bad, 'detail': str(bad or detail)})
+            return not bad
+        d = self.state.d
+        if not add('password', '' if d['password'] else 'none'):
+            return out
+        try:
+            info, end, seen = verify(path, [d['password'], d['oldPassword']], os.path.join(work, 'in'), self.tell)
+        except Fail as e:
+            add('files', '%s %s' % (e.code, e.detail))
+            return out
+        add('files', '', '%d, %s' % (end['files'], human(end['bytes'])))
+        cut, few, rows = [], [], 0
+        for n, x in info['databases'].items():
+            whole, tables = read_dump(os.path.join(work, 'in', 'databases', x['file']))
+            rows += tables
+            if not whole:
+                cut.append(n)
+            if tables < x['tables']:
+                few.append('%s %d/%d' % (n, tables, x['tables']))
+        if not read_dump(os.path.join(work, 'in', 'databases', '_users.sql.gz'))[0]:
+            cut.append('users')
+        add('database', ', '.join(cut), len(info['databases']))
+        add('rows', ', '.join(few), rows)
+        add('admin', '' if info['admins'] else 'none', info['admins'])
+        try:
+            s = json.load(open(os.path.join(work, 'in', 'state.json')))
+            add('secrets', '', len(s['targets']))
+        except (OSError, ValueError, KeyError) as e:
+            add('secrets', e or 'state.json')
+        need = [f for f in ('etc/postfix/main.cf', 'etc/dovecot/dovecot.conf', 'etc/amavisd/amavisd.conf', 'opt/www/greylist/index.php') if os.path.exists('/' + f)]
+        add('config', ', '.join('/' + f for f in need if f not in seen['need']))
+        keys = [f for f in KEY_FILES() if f.lstrip('/') not in seen['need']]
+        add('keys', ', '.join(keys), len(KEY_FILES()))
+        add('mail', '' if end['messages'] or not info['mailboxes'] or not any_mail(info['mailroots']) else 'none', end['messages'])
+        return out
+
+    # restore
+    def restore(self, path, password, by, app, server, mail, fresh=False, say=None):
+        whole, d = 6, self.state.d
+        step = say or (lambda n, s, w='': self.step(n, whole, s, w))
+        now = d['password'] or password
+        with self.work_dir() as work:
+            step(1, 'open', os.path.basename(path))
+            info, end, _ = verify(path, [password, d['password'], d['oldPassword']], work + '/in', self.tell)
+            have = app_version()
+            if app and not fresh and re.match(r'^[\d.]+$', have) and ver(info['version']) > ver(have):
+                raise Fail('bak_newer', info['version'])
+            if (app or server) and not info['admins']:
+                raise Fail('bak_no_admin')
+            for n, x in info['databases'].items():
+                if not read_dump(os.path.join(work, 'in/databases', x['file']))[0]:
+                    raise Fail('bak_damaged', n)
+            pws = [password, d['password'], d['oldPassword']]
+            before = None
+            if (app or server) and not fresh:
+                step(2, 'before')
+                bi, before, _, _ = self.build(BEFORE, now, mail=False)
+                self.keep_before()
+            running = [u for u in UNITS if active(u) and (server or u == 'greylist-ui-maillog')] if (app or server) and not fresh else []
+            try:
+                self.apply(path, pws, work, info, app, server, mail, fresh, step, running)
+            except Exception as e:
+                log('backup: the restore failed: %s' % e)
+                traceback.print_exc()
+                why = ' '.join(filter(None, code_of(e))).replace('internal ', '')
+                if not before:
+                    raise
+                try:
+                    with self.work_dir() as back:
+                        verify(before, [now], back + '/in', self.tell)
+                        self.apply(before, [now], back, bi, app, server, False, False, step, running)
+                except Exception as e2:
+                    raise Fail('bak_restore_broken', '%s. %s' % (why, e2))
+                raise Fail('bak_restore_back', why)
+            step(6, 'done')
+        with self.mu:
+            if app or server:
+                self.job['restart'] = True   # the web interface has to sign in again
+
+    def keep_before(self):
+        l = sorted((os.path.join(BEFORE, n) for n in os.listdir(BEFORE) if NAME_RE.match(n)), key=os.path.getmtime, reverse=True)
+        for p in l[KEEP_BEFORE:]:
+            os.unlink(p)
+
+    def apply(self, path, pws, work, info, app, server, mail, fresh, step, running):
+        dbs = os.path.join(work, 'in/databases')
+        want = [n for n in info['databases'] if (app if n == APPDB else server)]
+        for u in running:
+            call(['systemctl', 'stop', u], timeout=300)
+        try:
+            step(3, 'database_back')
+            for n in want:
+                self.tell(n) if not fresh else log('  database ' + n)
+                load_dump(n, os.path.join(dbs, info['databases'][n]['file']))
+            if server:
+                load_dump('users', dbs + '/_users.sql.gz')
+                if fresh:
+                    load_dump('root', dbs + '/_root.sql.gz')
+            if server or mail:
+                step(4, 'files_back')
+                w = Writer(info['mailroots'], server, mail, fresh)
+                with unlocked(path, pws) as z:
+                    for name, i, f in entries(z):
+                        if name.startswith('files/'):
+                            w.put('/' + name[6:], i, f)
+                            if w.count % 500 == 0:
+                                self.tell('%d' % w.count)
+                w.finish()
+                log('backup: %d files written, %d messages, %d were there' % (w.count, w.mails, w.there))
+                for x in w.failed[:20]:
+                    log('backup: not written: ' + x)
+                if w.failed and not fresh:
+                    raise Fail('internal', '; '.join(w.failed[:5]))
+            if app:
+                self.take_state(json.load(open(os.path.join(work, 'in/state.json'))))
+        except BaseException:
+            for u in running:
+                call(['systemctl', 'start', u], timeout=300)
+            raise
+        step(5, 'services')
+        if server:
+            finish_system(fresh)
+        if server and not fresh:
+            call(['systemctl', 'daemon-reload'])
+            c, _, e = call(['nginx', '-t'])
+            if c:
+                raise Fail('internal', e)
+            for u in ('mariadb', 'php-fpm'):
+                if active(u) and call(['systemctl', 'restart', u], timeout=300)[0]:
+                    raise Fail('internal', '%s does not start' % u)
+            call(['systemctl', 'reload', 'nginx'])
+        for u in running:
+            call(['systemctl', 'reset-failed', u])
+            call(['systemctl', 'start', u], timeout=300)
+        if running:
+            time.sleep(5)
+            down = [u for u in running if not active(u)]
+            if down:
+                raise Fail('internal', 'not running: ' + ', '.join(down))
+        if mail and shutil.which('doveadm') and active('dovecot'):
+            call(['doveadm', 'quota', 'recalc', '-A'], timeout=1800)
+
+    def take_state(self, s):
+        with self.state.lock:
+            d = self.state.d
+            if s.get('password') and s['password'] != d['password']:
+                d['oldPassword'], d['password'] = d['password'] or s.get('oldPassword', ''), s['password']
+            d['settings'].update(s['settings'])
+            d['settings']['plan']['since'] = time.time()
+            d['targets'] = s['targets']
+            if not d['runs']:
+                d['runs'], d['trials'] = s.get('runs', []), s.get('trials', [])
+            d['seq'] = max(d['seq'], s.get('seq', 0))
+            self.state.save()
+
+
+def ver(v):
+    return [int(x) for x in re.findall(r'\d+', v)]
+
+
+def KEY_FILES():
+    out = []
+    for d in ('/var/lib/dkim', '/etc/letsencrypt/live'):
+        for r, _, fs in os.walk(d):
+            out += [os.path.join(r, f) for f in fs if f.endswith('.pem')]
+    c, o, _ = call(['nginx', '-T'], timeout=20) if shutil.which('nginx') else (1, '', '')
+    out += [os.path.realpath(x) for x in re.findall(r'^\s*ssl_certificate(?:_key)?\s+([^;$]+);', o, re.M) if os.path.exists(x)]
+    return sorted({p for p in out if p.startswith(tuple(r + '/' for r in ROOTS))})
+
+
+def any_mail(roots):
+    for r in roots:
+        for d, ds, fs in os.walk(r):
+            if fs and os.path.basename(d) in ('cur', 'new'):
+                return True
+    return False
+
+
+def verify(path, passwords, to, tell=None):
+    """Reads a whole backup and compares it with its manifest. Everything but the files of the server is unpacked into to."""
+    os.makedirs(to, 0o700, exist_ok=True)
+    sha, n, size, end, told = hashlib.sha256(), 0, 0, None, 0
+    seen = {'need': set()}
+    with unlocked(path, passwords) as z:
+        for name, i, f in entries(z):
+            if name == 'manifest.json':
+                end = json.load(f)
+                continue
+            if not i.isdir() and (name.startswith(('files/etc/', 'files/var/lib/dkim/', 'files/opt/www/greylist/')) or name.endswith(('.pem', '.key', '.crt', '.cer'))):
+                seen['need'].add(name[6:])
+            if i.isdir():
+                line = ('d', name)
+            elif i.issym():
+                line = ('l', name, i.linkname)
+            else:
+                h, out = hashlib.sha256(), None
+                if not name.startswith('files/'):
+                    p = os.path.join(to, name)
+                    os.makedirs(os.path.dirname(p), 0o700, exist_ok=True)
+                    out = open(p, 'wb')
+                while True:
+                    b = f.read(1 << 18)
+                    if not b:
+                        break
+                    h.update(b)
+                    if out:
+                        out.write(b)
+                if out:
+                    out.close()
+                line = ('f', h.hexdigest(), i.size, name)
+                n, size = n + 1, size + (i.size if name.startswith(('files/', 'databases/', 'system/')) else 0)
+                if tell and size - told > 20 << 20:
+                    told = size
+                    tell(human(size))
+            sha.update((' '.join(map(str, line)) + '\n').encode('utf-8', 'surrogateescape'))
+    if not end or end.get('app') != 'iRedMail':
+        raise Fail('bak_damaged', 'manifest.json')
+    if end['digest'] != sha.hexdigest() or end['files'] != n:
+        raise Fail('bak_damaged', 'the contents differ from the manifest')
+    return json.load(open(to + '/info.json')), end, seen
+
+
+def look(path, passwords):
+    with unlocked(path, passwords) as z:
+        for name, i, f in entries(z):
+            if name == 'info.json':
+                return json.load(f)
+    raise Fail('bak_damaged', 'info.json')
+
+
+def read_dump(p):
+    """Whether a dump has its end, and how many tables are in it."""
+    n, last = 0, b''
+    try:
+        with gzip.open(p) as z:
+            for l in z:
+                if l.startswith(b'CREATE TABLE '):
+                    n += 1
+                last = (last + l)[-400:]
+    except (OSError, EOFError, zlib.error):
+        return False, n
+    return b'-- Dump completed' in last, n
+
+
+def load_dump(name, p):
+    c = subprocess.Popen(['mysql', '--default-character-set=utf8mb4', '--max-allowed-packet=1G'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    err = []
+    r = threading.Thread(target=lambda: err.append(c.stderr.read()))
+    r.start()
+    try:
+        with gzip.open(p) as z:
+            shutil.copyfileobj(z, c.stdin, 1 << 18)
+        c.stdin.close()
+    except BrokenPipeError:
+        pass
+    code = c.wait()
+    r.join()
+    if code:
+        raise Fail('bak_database_back', '%s: %s' % (name, err[0].decode('utf-8', 'replace')))
+
+
+class Writer:
+    """Puts files back. Messages are only added, a mailbox never loses anything."""
+    def __init__(self, mailroots, server, mail, fresh):
+        self.roots, self.server, self.mail, self.fresh = tuple(r + '/' for r in mailroots), server, mail, fresh
+        self.count = self.mails = self.there = 0
+        self.ids, self.dirs, self.failed, self.known = {}, [], [], collections.OrderedDict()
+        self.keep = tuple('/etc/' + k for k in KEEP)
+        self.new_dirs = set()
+
+    def id(self, i):
+        k = (i.uname, i.gname, i.uid, i.gid)
+        if k not in self.ids:
+            try:
+                u = pwd.getpwnam(i.uname).pw_uid
+            except KeyError:
+                u = i.uid
+            try:
+                g = grp.getgrnam(i.gname).gr_gid
+            except KeyError:
+                g = i.gid
+            self.ids[k] = u, g
+        return self.ids[k]
+
+    def wanted(self, p):
+        if (p + '/').startswith(self.roots):
+            return self.mail
+        if not self.server or p.startswith(STATE):
+            return False
+        if any(p == k or p.startswith(k + '/') for k in self.keep):
+            return False
+        if not self.fresh:
+            if p == '/root/.my.cnf':   # belongs to the administrator of the database, who stays too
+                return False
+            if p.startswith(OWN) and os.path.lexists(p):
+                return False
+            if (p + '/').startswith('/var/spool/postfix/'):   # what was waiting then has been delivered meanwhile
+                return False
+        return True
+
+    def put(self, p, i, f):
+        if not self.wanted(p):
+            return
+        try:
+            self._put(p, i, f)
+        except OSError as e:
+            if e.errno == 28:
+                raise
+            self.failed.append('%s: %s' % (p, e.strerror or e))
+
+    def folder(self, d):
+        if d not in self.known:
+            s = set()
+            for x in ('cur', 'new'):
+                with contextlib.suppress(OSError):
+                    s |= {n.split(':')[0] for n in os.listdir(os.path.join(d, x))}
+            self.known[d] = s
+            if len(self.known) > 500:
+                self.known.popitem(last=False)
+        return self.known[d]
+
+    def _put(self, p, i, f):
+        u, g = self.id(i)
+        up = os.path.dirname(p)
+        if not os.path.isdir(up):
+            os.makedirs(up, 0o755)
+        if i.isdir():
+            if not os.path.isdir(p):
+                if os.path.lexists(p):
+                    os.unlink(p)
+                os.mkdir(p, 0o700)
+                self.new_dirs.add(p)
+            elif os.path.islink(p) or ((p + '/').startswith(self.roots) and not self.fresh):
+                return
+            os.chown(p, u, g)
+            os.chmod(p, i.mode)
+            self.dirs.append((p, i.mtime))
+            return
+        in_mail = (p + '/').startswith(self.roots)
+        if in_mail and i.isreg() and os.path.basename(up) in ('cur', 'new'):
+            s, base = self.folder(os.path.dirname(up)), os.path.basename(p).split(':')[0]
+            if base in s:
+                self.there += 1
+                return
+            s.add(base)
+            self.mails += 1
+        elif in_mail and not self.fresh and os.path.lexists(p) and not (p.endswith('.sieve') or '/sieve/' in p):
+            self.there += 1
+            return
+        if os.path.isdir(p) and not os.path.islink(p):
+            self.failed.append('%s: a directory is there' % p)
+            return
+        tmp = os.path.join(up, '.glui-restore-%d' % os.getpid())
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        try:
+            if i.issym():
+                os.symlink(i.linkname, tmp)
+                os.lchown(tmp, u, g)
+            else:
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as o:
+                    shutil.copyfileobj(f, o, 1 << 18)
+                os.chown(tmp, u, g)
+                os.chmod(tmp, i.mode)
+                os.utime(tmp, (i.mtime, i.mtime))
+            os.replace(tmp, p)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        self.count += 1
+
+    def finish(self):
+        for p, t in reversed(self.dirs):
+            with contextlib.suppress(OSError):
+                os.utime(p, (t, t))
+
+
+def finish_system(fresh):
+    call(['ldconfig'])
+    if shutil.which('selinuxenabled') and subprocess.run(['selinuxenabled']).returncode == 0 and shutil.which('restorecon'):
+        call(['restorecon', '-R'] + [r for r in ROOTS if os.path.isdir(r)], timeout=3600)
+    if fresh:
+        with contextlib.suppress(Fail):
+            call(['update-ca-trust'])
+
+
+# ---------------------------------------------------------------- a new server
+
+def add_accounts(src):
+    """Adds users and groups that are missing, with their numbers and passwords. Those that are here stay."""
+    for name, secret, id_at in (('group', 'gshadow', 2), ('passwd', 'shadow', 2)):
+        have = {l.split(':')[0] for l in open('/etc/' + name, encoding='utf-8')}
+        used = {l.split(':')[id_at] for l in open('/etc/' + name, encoding='utf-8')}
+        new = [l.rstrip('\n').split(':') for l in open(os.path.join(src, name), encoding='utf-8', errors='surrogateescape')]
+        new = [l for l in new if len(l) > 3 and l[0] not in have]
+        for l in new:
+            if l[id_at] in used:
+                if l[0] == 'vmail':   # postfix and dovecot use its number, not its name
+                    raise Fail('internal', 'the %s number %s is taken on this server and the mailboxes need it. Remove its owner or give it another number.' % ('group' if name == 'group' else 'user', l[id_at]))
+                n = next(x for x in range(980, 200, -1) if str(x) not in used)
+                log('  %s %s: number %s is taken, using %d' % (name, l[0], l[id_at], n))
+                l[id_at] = str(n)
+            used.add(l[id_at])
+        if name == 'passwd':   # the number of the group may have changed
+            mine = {l.split(':')[0]: l.split(':')[2] for l in open('/etc/group', encoding='utf-8')}
+            old = {l.split(':')[2]: l.split(':')[0] for l in open(os.path.join(src, 'group'), encoding='utf-8', errors='surrogateescape')}
+            for l in new:
+                l[3] = mine.get(old.get(l[3], ''), l[3])
+        names = {l[0] for l in new}
+        with open('/etc/' + name, 'a', encoding='utf-8', errors='surrogateescape') as f:
+            f.writelines(':'.join(l) + '\n' for l in new)
+        there = {l.split(':')[0] for l in open('/etc/' + secret, encoding='utf-8')}
+        with open('/etc/' + secret, 'a', encoding='utf-8', errors='surrogateescape') as f:
+            f.writelines(l if l.endswith('\n') else l + '\n' for l in open(os.path.join(src, secret), encoding='utf-8', errors='surrogateescape') if l.split(':')[0] in names - there)
+        log('  %d added to /etc/%s' % (len(new), name))
+        if name == 'group':   # memberships of groups that were here
+            lines = [l.rstrip('\n').split(':') for l in open('/etc/group', encoding='utf-8')]
+            old = {l.split(':')[0]: l.rstrip('\n').split(':')[3] for l in open(os.path.join(src, 'group'), encoding='utf-8', errors='surrogateescape')}
+            for l in lines:
+                l[3] = ','.join(dict.fromkeys(x for x in (l[3] + ',' + old.get(l[0], '')).split(',') if x))
+            write_file('/etc/group.glui', ''.join(':'.join(l) + '\n' for l in lines), 0o644)
+            os.chmod('/etc/group.glui', 0o644)
+            os.replace('/etc/group.glui', '/etc/group')
+
+
+def new_server(b, path, password):
+    """Builds the mail server again on a freshly installed system of the same major version."""
+    with b.work_dir() as work:
+        log('== Checking the backup')
+        info, end, _ = verify(path, [password], work + '/in')
+        major = lambda s: (re.search(r'release (\d+)', s) or [0, ''])[1]
+        if major(info['os']) != major(first_line('/etc/redhat-release')):
+            raise Fail('internal', 'the backup is from "%s", this is "%s". Install the same major version.' % (info['os'], first_line('/etc/redhat-release')))
+        log('== Users and groups')
+        add_accounts(work + '/in/system')
+        log('== Package repositories')
+        with unlocked(path, [password]) as z:
+            w = Writer(info['mailroots'], True, False, True)
+            for name, i, f in entries(z):
+                if name.startswith(('files/etc/yum.repos.d/', 'files/etc/pki/rpm-gpg/', 'files/etc/dnf/modules.d/')) and not (name.endswith('.repo') and os.path.exists('/' + name[6:])):
+                    w.put('/' + name[6:], i, f)
+        log('== Packages, this takes a while')
+        want = open(work + '/in/system/packages.txt').read().split()
+        have = set(call(['rpm', '-qa', '--qf', '%{NAME}\\n'])[1].split())
+        miss = [p for p in want if p not in have]
+        if miss:
+            subprocess.run(['dnf', '-y', '--setopt=strict=0', '--setopt=*.skip_if_unavailable=1', '--setopt=install_weak_deps=0', '--skip-broken', 'install'] + miss, stdin=subprocess.DEVNULL)
+            have = set(call(['rpm', '-qa', '--qf', '%{NAME}\\n'])[1].split())
+            miss = [p for p in want if p not in have]
+            log('  not installed: ' + (' '.join(miss) or 'none'))
+        if not shutil.which('mysql') or not shutil.which('nginx') or not shutil.which('postfix'):
+            raise Fail('internal', 'mariadb-server, nginx or postfix could not be installed, look at the output of dnf above')
+        log('== Databases, configuration and mail')
+        call(['systemctl', 'daemon-reload'])
+        call(['systemctl', 'enable', 'mariadb'])
+        c, _, e = call(['systemctl', 'start', 'mariadb'], timeout=300)
+        if c:
+            raise Fail('internal', 'mariadb does not start: ' + e)
+        b.restore(path, password, 'root', True, True, True, True, lambda n, s, w='': log('  %d/6 %s %s' % (n, s, w)))
+        log('== Services')
+        with contextlib.suppress(Fail, OSError):
+            if first_line('/etc/hostname'):
+                call(['hostname', first_line('/etc/hostname')])
+        # What was waiting in the queue may have been delivered after the backup, so nothing leaves by itself.
+        if shutil.which('postsuper'):
+            call(['postsuper', '-s'])
+            call(['postsuper', '-h', 'ALL'])
+        call(['systemctl', 'daemon-reload'])
+        if not os.path.exists('/var/lib/clamav/main.cvd') and not os.path.exists('/var/lib/clamav/main.cld') and shutil.which('freshclam'):
+            log('  virus signatures')
+            with contextlib.suppress(Fail):
+                call(['freshclam', '--quiet'], timeout=900)
+        bad = []
+        units = ['mariadb.service'] + [u for u in info['units'] if u not in ('mariadb.service', 'greylist-ui-backup.service') and not u.startswith(('user@', 'getty@', 'serial-getty@', 'systemd-', 'dbus', 'NetworkManager', 'sshd'))]
+        for u in units:
+            if call(['systemctl', 'cat', u])[0]:
+                continue
+            c, _, e = call(['systemctl', 'restart', u], timeout=300)
+            if c:
+                bad.append(u)
+        log('  running: %d, not running: %s' % (len(units) - len(bad), ', '.join(bad) or 'none'))
+        if os.path.exists('/etc/systemd/system/greylist-ui-backup.service'):
+            call(['systemctl', 'restart', 'greylist-ui-backup'])
+        return bad
+
+
+# ---------------------------------------------------------------- instructions
+
+def guide(i):
+    """RESTORE.md, which goes with every backup. It holds no secrets."""
+    r = {'FILE': i['file'], 'HOST': i['host'], 'MADE': i['madeText'], 'VERSION': i['version'], 'IREDMAIL': i['iredmail'] or 'unknown', 'OS': i['os'] or 'unknown', 'ITER': str(i['iter']), 'URL': URL, 'FQDN': i['fqdn'], 'BEFORE': BEFORE}
+    return re.sub(r'@([A-Z]+)@', lambda m: r[m.group(1)], GUIDE)
+
+
+GUIDE = """# Restoring the backup of @HOST@
+
+File `@FILE@`, made @MADE@ by iRedMailu-greylist-ui @VERSION@.
+iRedMail: @IREDMAIL@. System: @OS@.
+
+You need the password of the backups. Nobody can open the file without it.
+
+**In it:** all databases with their users and rights, all mailboxes, the whole `/etc` with the settings, certificates and
+keys, DKIM keys, `/root`, `/home`, `/opt`, `/srv`, `/usr/local`, `/var/www`, `/var/lib`, `/var/spool` with the mail queue and
+cron, files in `/usr` that belong to no package, the list of packages and users, and this program.
+
+**Not in it:** packages of the system and virus signatures, they are downloaded again.
+
+## 1. The server still works
+
+Open the page *Backups* in iRedMailu-greylist-ui and use *Restore from a file*, or *Backups there* at the place where the
+backups are.
+
+## 2. A new server
+
+Install a minimal system of the same major version (@OS@) with internet access. Do not install iRedMail,
+everything comes from the backup. Copy the backup to the server. All commands run as root.
+
+Take the restore program out of the backup. `openssl` asks for the password:
+
+```bash
+dnf -y install python3 openssl tar gzip
+```
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter @ITER@ -md sha256 -in @FILE@ | tar xz iRedMail-backup/greylist-ui-backup
+```
+
+`openssl` may report a broken pipe, that is fine. The next command only shows what is in the backup:
+
+```bash
+python3 iRedMail-backup/greylist-ui-backup restore @FILE@
+```
+
+This one builds the server. It adds the users, installs the packages, and puts back the databases, the configuration and
+the mail:
+
+```bash
+python3 iRedMail-backup/greylist-ui-backup restore @FILE@ --new-server --yes
+```
+
+Then restart the server and look at these things:
+
+* The IP address. Network settings, disks and the boot loader of the new server are kept. If the address is a new one,
+  change the DNS records of @FQDN@ (A, AAAA, PTR, SPF).
+* The mail queue. Messages that were waiting are on hold, because they may have been delivered after the backup was made.
+  Release or delete them on the page *Queue*.
+* The password of root is the one of the new server.
+
+## Without the program
+
+The whole archive can be unpacked with standard tools:
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter @ITER@ -md sha256 -in @FILE@ | tar xz
+```
+
+`files/` has the files of the server under their full paths, `databases/` the dumps for `mysql`
+(`zcat vmail.sql.gz | mysql`), `system/` the lists of packages and users.
+
+## Only one part
+
+`--only app` restores iRedMailu-greylist-ui (mail history and backup settings), `--only server` the databases, accounts and
+configuration of the mail server, `--only mail` the mailboxes.
+
+## What a restore does on a running server
+
+The databases and the configuration that are there are saved first, locked with the same password, into
+`@BEFORE@`. When a service does not start afterwards, they are returned. Files of the same names are replaced, others stay.
+Messages are only added, a mailbox never loses anything. The mail queue, network settings, disks, the boot loader and
+the list of system users are left alone.
+"""
+
+
+# ---------------------------------------------------------------- the web interface
+
+def web_user():
+    u = 'nginx'
+    with contextlib.suppress(OSError):
+        m = re.search(r'^user\s*=\s*(\S+)', open('/etc/php-fpm.d/www.conf').read(), re.M)
+        u = m.group(1) if m else u
+    try:
+        p = pwd.getpwnam(u)
+        return p.pw_uid, p.pw_gid
+    except KeyError:
+        return 0, 0
+
+
+def password_ok(h, pw):
+    """The same schemes as verify_password in index.php."""
+    up, p = h.upper(), pw.encode()
+    for n, algo, size in (('{SSHA512}', 'sha512', 64), ('{SHA512}', 'sha512', 64), ('{SSHA256}', 'sha256', 32), ('{SHA256}', 'sha256', 32), ('{SSHA}', 'sha1', 20), ('{SHA}', 'sha1', 20)):
+        if up.startswith(n):
+            try:
+                raw = base64.b64decode(h[len(n):], validate=True)
+            except (binascii.Error, ValueError):
+                return False
+            return len(raw) >= size and hmac.compare_digest(raw[:size], hashlib.new(algo, p + raw[size:]).digest())
+    if up.startswith('{PLAIN}'):
+        return hmac.compare_digest(h[7:].encode(), p)
+    if up.startswith('{PLAIN-MD5}'):
+        return hmac.compare_digest(h[11:].encode(), hashlib.md5(p).hexdigest().encode())
+    m = re.match(r'^\{(CRYPT|MD5|MD5-CRYPT|SHA256-CRYPT|SHA512-CRYPT|BLF-CRYPT)\}', up)
+    h = h[m.end():] if m else h
+    if not h.startswith('$'):
+        return False
+    import crypt   # newer Pythons do not have it, and a restore does not need it
+    c = crypt.crypt(pw, h)
+    return bool(c) and len(c) > 13 and hmac.compare_digest(c, h)
+
+
+def admin_hash(user):
+    if not re.match(r"^[^\s'\"\\]{3,255}$", user):
+        return None
+    db = vmail_db()
+    r = sql("SELECT a.password FROM `%s`.admin a WHERE a.username='%s' AND a.active=1 AND EXISTS (SELECT 1 FROM `%s`.domain_admins d WHERE d.username=a.username AND d.domain='ALL' AND d.active=1) "
+            "UNION ALL SELECT m.password FROM `%s`.mailbox m WHERE m.username='%s' AND m.active=1 AND m.isglobaladmin=1 LIMIT 1" % (db, user, db, db, user))
+    return r[0][0] if r else None
+
+
+class Api:
+    TEXT = ('name', 'path', 'host', 'user', 'share', 'domain', 'tlsCheck', 'ca', 'pin', 'sshCert')
+    FLAGS = ('enabled', 'passive', 'implicit', 'smbEncrypt')
+    SLOW = {'try', 'list', 'remove', 'look', 'host_trust', 'key_new', 'key_own', 'cert_new', 'cert_own'}
+
+    def __init__(self, b):
+        self.b, self.sessions, self.fails, self.later, self.mu = b, {}, [], {}, threading.Lock()
+        with contextlib.suppress(OSError, ValueError):
+            self.sessions = json.load(open(STATE + '/sessions.json'))
+
+    # who is asking
+    def login(self, user, pw):
+        now = time.time()
+        with self.mu:
+            self.fails = [t for t in self.fails if now - t < 900]
+            if len(self.fails) >= 10:
+                raise Fail('bak_locked')
+        h = admin_hash(user)
+        if not h or not pw or len(pw) > 1024 or not password_ok(h, pw):
+            with self.mu:
+                self.fails.append(now)
+            raise Fail('bak_password_bad')
+        token = secrets.token_hex(32)
+        with self.mu:
+            self.sessions = {k: v for k, v in self.sessions.items() if v['until'] > now}
+            self.sessions[hashlib.sha256(token.encode()).hexdigest()] = {'user': user, 'until': now + SESSION, 'hash': hashlib.sha256(h.encode()).hexdigest()}
+            write_file(STATE + '/sessions.json', json.dumps(self.sessions))
+        return {'token': token}
+
+    def who(self, m):
+        k = hashlib.sha256(str(m.get('token')).encode()).hexdigest()
+        s = self.sessions.get(k)
+        if not s or s['until'] < time.time() or s['user'] != m.get('user'):
+            raise Fail('bak_unlock')
+        h = admin_hash(s['user'])   # it ends with the account or with a change of its password
+        if not h or hashlib.sha256(h.encode()).hexdigest() != s['hash']:
+            raise Fail('bak_unlock')
+        return s['user']
+
+    def handle(self, m, body):
+        a = m.get('action')
+        if a == 'login':
+            return self.login(str(m.get('user', '')).lower(), str(m.get('password', '')))
+        if a == 'logout':
+            with self.mu:
+                self.sessions.pop(hashlib.sha256(str(m.get('token')).encode()).hexdigest(), None)
+                write_file(STATE + '/sessions.json', json.dumps(self.sessions))
+            return {}
+        by = self.who(m)
+        if a == 'later':
+            with self.mu:
+                x = self.later.get(m.get('id'))
+            if not x:
+                raise Fail('bad_request')
+            return self.wait(m['id'], x)
+        if a in self.SLOW:
+            i, x = secrets.token_hex(8), {'e': threading.Event()}
+            with self.mu:
+                self.later[i] = x
+
+            def go():
+                try:
+                    x['v'] = self.do(a, m, by, None)
+                except Exception as e:
+                    x['x'] = e
+                x['e'].set()
+            threading.Thread(target=go, daemon=True).start()
+            return self.wait(i, x)
+        return self.do(a, m, by, body)
+
+    def wait(self, i, x):
+        """A long answer comes in parts, the web server would not wait for it."""
+        if not x['e'].wait(20):
+            return {'later': i}
+        with self.mu:
+            self.later.pop(i, None)
+        if 'x' in x:
+            raise x['x']
+        return x['v']
+
+    def view(self, t):
+        v = {k: t.get(k) for k in ('id', 'kind', 'port', 'pub', 'clientCert') + self.TEXT + self.FLAGS}
+        v.update(hasPassword=bool(t.get('password')), hasKey=bool(t.get('key')), hasClientKey=bool(t.get('clientKey')), hostKeyPrint=key_text(t.get('hostKey')), clientCertInfo=cert_info(t.get('clientCert')), last=t.get('last'))
+        return v
+
+    def merge(self, i, n):
+        """Takes what was entered over the saved place. Keys and certificates have their own actions."""
+        old = dict(self.b.state.target(i)) if i else {'id': '', 'last': None}
+        if n is None:
+            if not i:
+                raise Fail('bad_request')
+            return old
+        t = dict(old)
+        t['kind'] = str(n.get('kind'))
+        for k in self.TEXT:
+            t[k] = str(n.get(k) or '').strip()
+        for k in self.FLAGS:
+            t[k] = bool(n.get(k))
+        try:
+            t['port'] = int(n.get('port') or 0)
+        except (ValueError, TypeError):
+            raise Fail('bak_field', 'port')
+        t['pin'] = t['pin'].lower().replace(':', '').replace(' ', '')
+        new = n.get('newPassword')
+        moved = i and (t['kind'], t['host'].lower(), t['port']) != (old['kind'], old['host'].lower(), old['port'])
+        if moved and old.get('password') and new is None:   # otherwise the saved password could be sent to any server that is entered here
+            raise Fail('bak_password_again')
+        if moved:
+            t['hostKey'] = ''
+        if t['sshCert'] and not re.match(r'^\S+-cert-v01@openssh\.com [A-Za-z0-9+/=]+( .*)?$', t['sshCert']):
+            raise Fail('bak_field', 'sshCert')
+        if t['ca'] and not cert_info(t['ca']):
+            raise Fail('bak_field', 'ca')
+        t['name'] = t['name'] or t['host'] + t['path']
+        if new is not None:
+            if len(new) > 512 or CONTROL.search(new):
+                raise Fail('bak_field', 'password')
+            t['password'] = new
+        target_check(t)
+        return t
+
+    def store(self, t):
+        st = self.b.state
+        with st.lock:
+            l = st.d['targets']
+            if not t['id']:
+                if len(l) >= MAX_TARGETS:
+                    raise Fail('bak_many')
+                t['id'] = secrets.token_hex(6)
+                l.append(t)
+            else:
+                st.target(t['id'])
+                st.d['targets'] = [t if x['id'] == t['id'] else x for x in l]
+            st.save()
+        return self.view(t)
+
+    def do(self, a, m, by, body):
+        b, st = self.b, self.b.state
+        d, tid, name = st.d, str(m.get('id') or ''), str(m.get('name') or '')
+
+        def change(**kw):
+            return self.store(dict(st.target(tid), **kw))
+        if a == 'state':
+            s, now = d['settings'], time.time()
+            return {'targets': [self.view(t) for t in d['targets']], 'runs': d['runs'][:40], 'trials': d['trials'][:8], 'job': dict(b.job), 'settings': s, 'hasPassword': bool(d['password']),
+                    'next': iso(plan_time(s['plan'], now, 1)) if s['plan']['every'] != 'off' else None, 'now': time.strftime('%H:%M'), 'zone': time.strftime('%Z'), 'host': host_name(),
+                    'smb': bool(shutil.which('smbclient')), 'ssh': bool(shutil.which('sftp')), 'folder': LOCAL, 'before': BEFORE, 'ports': PORTS, 'problem': b.problem()}
+        if a == 'job':
+            return dict(b.job)
+        if a == 'settings':
+            n = m.get('settings') or {}
+            p = n.get('plan') or {}
+            extra = [os.path.normpath(x.strip()) for x in n.get('extra') or [] if str(x).strip()]
+            if any(not x.startswith('/') or CONTROL.search(x) or x == '/' or x.split('/')[1] in ('proc', 'sys', 'dev', 'run') for x in extra) or len(extra) > 50:
+                raise Fail('bak_field', 'extra')
+            if p.get('every') not in ('off', 'day', 'week') or p.get('day') not in range(7) or not re.match(r'^([01]\d|2[0-3]):[0-5]\d$', str(p.get('time'))) or type(n.get('keep')) is not int or not 1 <= n['keep'] <= 1000 \
+                    or type(n.get('keepDays')) is not int or not 0 <= n['keepDays'] <= 3650 or n.get('verify') not in ('off', 'after', 'week'):
+                raise Fail('bad_request')
+            with st.lock:
+                o = d['settings']['plan']
+                same = all(p[k] == o[k] for k in ('every', 'day', 'time'))
+                d['settings'] = {'plan': {'every': p['every'], 'day': p['day'], 'time': p['time'], 'since': o.get('since', 0) if same else time.time()}, 'keep': n['keep'], 'keepDays': n['keepDays'], 'verify': n['verify'],
+                                 'logs': bool(n.get('logs')), 'extra': extra}
+                st.save()
+            return {}
+        if a == 'password':
+            p = str(m.get('password') or '')
+            if not 10 <= len(p) <= 200 or CONTROL.search(p):
+                raise Fail('bak_password_short')
+            with st.lock:
+                d['oldPassword'], d['password'] = d['password'], p
+                st.save()
+            log('backup: %s changed the password of the backups' % by)
+            return {}
+        if a == 'save':
+            return self.store(self.merge(tid, m.get('target') or {}))
+        if a == 'switch':
+            return change(enabled=not st.target(tid)['enabled'])
+        if a == 'delete':
+            with st.lock:
+                st.target(tid)
+                d['targets'] = [t for t in d['targets'] if t['id'] != tid]
+                st.save()
+            return {}
+        if a == 'try':
+            return try_place(self.merge(tid, m.get('target')))
+        if a == 'host_trust':
+            t = st.target(tid)
+            k = scan_key(t['host'], t['port'])
+            if key_text(k) != m.get('text'):   # only what the server shows now
+                raise Fail('bak_host_key', key_text(k))
+            return change(hostKey=k)
+        if a == 'host_forget':
+            return change(hostKey='')
+        if a == 'key_new':
+            s = Secrets()
+            try:
+                c, _, e = call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'iRedMail-backup@' + host_name(), '-f', s.dir + '/k'])
+                if c:
+                    raise Fail('bak_key', e)
+                return change(key=open(s.dir + '/k').read(), pub=open(s.dir + '/k.pub').read().strip(), keyPass='', sshCert='')
+            finally:
+                s.close()
+        if a == 'key_own':
+            text, s = str(m.get('text') or '').replace('\r\n', '\n').strip() + '\n', Secrets()
+            try:
+                s.put('phrase', str(m.get('password') or ''))
+                c, o, e = call(['ssh-keygen', '-y', '-f', s.put('key', text)], env=s.env())
+                if c:
+                    raise Fail('bak_key_locked' if 'passphrase' in e else 'bak_key', '' if 'passphrase' in e else e.replace(s.dir, ''))
+                return change(key=text, pub=' '.join(o.split()[:2]) + ' iRedMail-backup@' + host_name(), keyPass=str(m.get('password') or ''), sshCert='')
+            finally:
+                s.close()
+        if a == 'key_get':
+            return {'text': st.target(tid).get('key', '')}
+        if a == 'key_forget':
+            return change(key='', pub='', keyPass='', sshCert='')
+        if a == 'cert_new':
+            s = Secrets()
+            try:
+                c, _, e = call(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1825', '-subj', '/CN=iRedMail-backup-' + host_name(),
+                                '-addext', 'extendedKeyUsage=clientAuth', '-keyout', s.dir + '/k', '-out', s.dir + '/c'])
+                if c:
+                    raise Fail('bak_client_cert', e)
+                return change(clientCert=open(s.dir + '/c').read(), clientKey=open(s.dir + '/k').read())
+            finally:
+                s.close()
+        if a == 'cert_own':
+            c, k = own_cert(str(m.get('text') or ''), str(m.get('password') or ''))
+            return change(clientCert=c, clientKey=k)
+        if a == 'cert_forget':
+            return change(clientCert='', clientKey='')
+        if a == 'list':
+            with place(st.target(tid)) as p:
+                l = [(name_parts(n), n, s) for n, s in p.list().items()]
+            return {'list': [{'name': n, 'host': h, 'mine': h == host_name(), 'time': iso(at), 'size': s} for (h, at), n, s in sorted(l, key=lambda x: -x[0][1]) if h]}
+        if a == 'remove':
+            if not name_parts(name)[0]:
+                raise Fail('bad_request')
+            with place(st.target(tid)) as p:
+                there = p.list()
+                p.remove(name)
+                for c in companions(name):
+                    if c in there:
+                        with contextlib.suppress(Fail):
+                            p.remove(c)
+            log('backup: %s deleted %s' % (by, name))
+            return {}
+        if a == 'guide':
+            i = b.info()
+            return {'text': guide(i), 'name': 'RESTORE-%s.md' % i['host']}
+        if a == 'forget':
+            if name not in ('runs', 'trials'):
+                raise Fail('bad_request')
+            with st.lock:
+                d[name] = [r for r in d[name] if r['id'] != m['entry']] if m.get('entry') else []
+                st.save()
+            b.flag()
+            return {}
+        if a == 'run':
+            ids = [str(x) for x in m.get('ids') or []]
+            b.start('run', lambda: b.planned(by, ids))
+            return {}
+        if a == 'check':
+            b.start('check', lambda: b.trial(by, tid, name))
+            return {}
+        if a == 'make':
+            if not d['password']:
+                raise Fail('bak_no_password')
+            b.start('make', lambda: b.offer(lambda to: b.build(to, d['password'], True, d['settings']['logs'], lambda n, s: b.step(n, 2, s))[0]['file']))
+            return {}
+        if a == 'fetch':
+            def get(to):
+                b.step(1, 1, 'fetch', name)
+                return b.fetch(tid, name, to)[1]
+            b.start('fetch', lambda: b.offer(get))
+            return {}
+        if a == 'file':   # for a download, the web server sends it
+            p = b.file(m.get('file'))
+            os.utime(p)
+            return {'path': os.path.relpath(p, FILES)}
+        if a == 'upload':
+            return self.upload(m, body)
+        if a == 'look':
+            i = look(b.file(m.get('file')), [str(m.get('password') or ''), d['password'], d['oldPassword']])
+            return {k: i.get(k) for k in ('version', 'iredmail', 'os', 'made', 'host', 'admins', 'domains', 'mailboxes', 'mail')} | {'databases': len(i['databases'])} if sys.version_info >= (3, 9) else i
+        if a == 'restore':
+            app, server, mail = (bool(m.get(k)) for k in ('app', 'server', 'mail'))
+            if not (app or server or mail):
+                raise Fail('bad_request')
+            p, pw = b.file(m.get('file')), str(m.get('password') or '')
+            log('backup: %s restores %s (%s)' % (by, p, ', '.join(k for k in ('app', 'server', 'mail') if m.get(k))))
+            b.start('restore', lambda: b.restore(p, pw, by, app, server, mail))
+            return {}
+        raise Fail('bad_request')
+
+    def upload(self, m, body):
+        at, b = int(m.get('at') or 0), self.b
+        if at == 0:
+            if len(body) < 32 or body[:8] != b'Salted__':
+                raise Fail('bak_not_backup')
+            if free_space(STATE) < int(m.get('whole') or 0) + SPARE:
+                raise Fail('bak_space', STATE)
+            token, d = b.new_file()
+            p = os.path.join(d, 'backup.tar.gz.enc')
+        else:
+            token = m.get('file')
+            p = b.file(token)
+            if os.path.basename(p) != 'backup.tar.gz.enc' or os.path.getsize(p) != at:
+                raise Fail('bak_file_gone')
+        with open(p, 'ab') as f:
+            f.write(body)
+        os.chmod(p, 0o600)
+        return {'file': token}
+
+
+def own_cert(text, password):
+    """Reads a certificate with its key, PEM in any order or PFX in base64."""
+    s = Secrets()
+    try:
+        pw = s.put('pw', password + '\n')
+        if '-----BEGIN' not in text:
+            try:
+                raw = s.dir + '/x.pfx'
+                write_file(raw, base64.b64decode(text, validate=False))
+            except (binascii.Error, ValueError):
+                raise Fail('bak_client_cert')
+            for more in ([], ['-legacy']):
+                c, text, e = call(['openssl', 'pkcs12', '-nodes', '-in', raw, '-passin', 'file:' + pw] + more)
+                if not c:
+                    break
+            else:
+                raise Fail('bak_client_cert', 'PFX')
+        key = re.search(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.+?-----END [A-Z ]*PRIVATE KEY-----', text, re.S)
+        cert = '\n'.join(re.findall(r'-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----', text, re.S)) + '\n'
+        key = key.group(0) + '\n' if key else ''
+        if 'ENCRYPTED' in key:
+            c, key, e = call(['openssl', 'pkey', '-in', s.put('k', key), '-passin', 'file:' + pw])
+            if c:
+                raise Fail('bak_client_cert')
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(s.put('both', cert + key))
+        except (ssl.SSLError, OSError) as e:
+            raise Fail('bak_client_cert', e)
+        return cert, key
+    finally:
+        s.close()
+
+
+def serve():
+    os.umask(0o077)
+    os.makedirs(RUN, 0o755, exist_ok=True)
+    b = Backups()
+    api = Api(b)
+    b.tidy(True)
+    b.flag()
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(SOCK)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(SOCK)
+    uid, gid = web_user()
+    os.chown(SOCK, 0, gid)
+    os.chmod(SOCK, 0o660)
+    s.listen(32)
+
+    def client(c):
+        with c:
+            try:
+                c.settimeout(60)
+                _, peer, _ = struct.unpack('3i', c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if peer not in (0, uid):
+                    return
+                f = c.makefile('rb')
+                line = f.readline(4 << 20)
+                m = json.loads(line)
+                body = f.read(min(int(m.get('size') or 0), 16 << 20))
+                try:
+                    out = api.handle(m, body)
+                except Exception as e:
+                    code, detail = code_of(e)
+                    if code == 'internal':
+                        traceback.print_exc()
+                    out = {'error': code, 'detail': detail}
+                c.sendall(json.dumps(out).encode())
+            except (OSError, ValueError) as e:
+                log('api: %s' % e)
+            finally:   # an error can keep a reference to the file, so closing alone would not end the connection
+                with contextlib.suppress(OSError):
+                    c.shutdown(socket.SHUT_RDWR)
+
+    def watch():
+        while True:
+            time.sleep(60 - time.time() % 60)
+            try:
+                b.tidy()
+                if b.job['running'] or call(['systemctl', 'is-active', '-q', 'greylist-ui-update.service'])[0] == 0:
+                    continue
+                k = b.due(time.time())
+                if k == 'run':
+                    b.start('run', b.planned)
+                elif k == 'check':
+                    b.start('check', lambda: b.trial('plan'))
+            except Fail as e:
+                log('backup plan: %s' % e)
+            except Exception:
+                traceback.print_exc()
+    threading.Thread(target=watch, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    log('greylist-ui-backup is ready')
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=client, args=(c,), daemon=True).start()
+
+
+# ---------------------------------------------------------------- the command
+
+USAGE = """Backups of the mail server, the settings are on the page Backups of the web interface.
+
+Usage:
+  greylist-ui-backup run                      make a backup and send it to every place that is switched on
+  greylist-ui-backup restore FILE             show what is in a backup
+  greylist-ui-backup restore FILE --yes       restore it on this server
+  greylist-ui-backup restore FILE --new-server --yes
+                                              build the mail server again on a freshly installed system
+  greylist-ui-backup --help                   show this help
+
+Options of restore:
+  --only app|server|mail    only the web interface, only databases and configuration, or only the mailboxes
+  --password-file FILE      read the password of the backup from a file
+"""
+
+ERRORS = {
+    'bak_wrong_password': 'the password does not fit', 'bak_not_backup': 'this is not a backup of the mail server', 'bak_damaged': 'the backup is damaged', 'bak_busy': 'another backup or restore is running',
+    'bak_space': 'there is not enough free space', 'bak_newer': 'the backup is from a newer iRedMailu-greylist-ui, update it first', 'bak_no_admin': 'there is no administrator in the backup', 'bak_database': 'the database could not be read',
+    'bak_database_back': 'the database could not be restored', 'bak_restore_back': 'the restore failed and the previous state was returned', 'bak_restore_broken': 'the restore failed and the previous state could not be returned completely',
+    'bak_no_password': 'set the password of the backups in the web interface first', 'bak_nowhere': 'no place is switched on', 'bak_not_everywhere': 'the backup has not reached every place', 'bak_check': 'the backup did not pass the check',
+}
+
+
+def main():
+    if os.environ.get('GLUI_ASKPASS'):   # ssh asks for a password
+        n = 'phrase' if 'passphrase' in ' '.join(sys.argv[1:]).lower() else 'password'
+        try:
+            print(open(os.path.join(os.environ['GLUI_ASKPASS'], n)).read())
+        except OSError:
+            return 1
+        return 0
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help'):
+        print(USAGE, end='')
+        return 0
+    if os.geteuid():
+        print('ERROR: run as root', file=sys.stderr)
+        return 1
+    os.environ['HOME'] = '/root'
+    os.environ['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+    os.umask(0o077)
+    try:
+        if a == ['daemon']:
+            serve()
+        elif a == ['run']:
+            b = Backups()
+            f = b.take()
+            b.planned('root')
+            f.close()
+            for t in b.state.d['runs'][0]['targets']:
+                print('%s: %s' % (t['name'], b.state.d['runs'][0]['file']))
+        elif a[0] == 'restore':
+            return cli_restore(a[1:])
+        else:
+            print(USAGE, end='', file=sys.stderr)
+            return 2
+    except Fail as e:
+        print('ERROR: %s' % (ERRORS.get(e.code, e.code if e.code != 'internal' else '') + (': ' if e.detail and e.code != 'internal' else '') + e.detail), file=sys.stderr)
+        return 1
+    return 0
+
+
+def cli_restore(a):
+    f = only = pwfile = None
+    yes = fresh = False
+    while a:
+        x = a.pop(0)
+        if x == '--yes':
+            yes = True
+        elif x == '--new-server':
+            fresh = True
+        elif x == '--only' and a and a[0] in ('app', 'server', 'mail'):
+            only = a.pop(0)
+        elif x == '--password-file' and a:
+            pwfile = a.pop(0)
+        elif not f and not x.startswith('-'):
+            f = os.path.abspath(x)
+        else:
+            f = None
+            break
+    if not f or (fresh and only):
+        print(USAGE, end='', file=sys.stderr)
+        return 2
+    if not os.path.isfile(f):
+        raise Fail('internal', 'no such file: ' + f)
+    pw = open(pwfile).readline().rstrip('\r\n') if pwfile else getpass.getpass('Password of the backup: ')
+    i = look(f, [pw])
+    print('\nBackup:      %s\nMade:        %s on %s\niRedMail:    %s\nSystem:      %s\nWeb UI:      %s\nIn it:       %d databases, %d domains, %d mailboxes, %d administrators\n' % (
+        i['file'], i['madeText'], i['fqdn'], i['iredmail'], i['os'], i['version'], len(i['databases']), i['domains'], i['mailboxes'], i['admins']))
+    if not yes:
+        print('Nothing was changed. Run the command again with --yes to restore it.')
+        return 0
+    b = Backups()
+    lock = b.take()
+    try:
+        if fresh:
+            if os.path.exists('/etc/postfix/main.cf') and os.path.isdir('/var/vmail'):
+                raise Fail('internal', 'there is a mail server already, use the restore without --new-server')
+            bad = new_server(b, f, pw)
+            print('\nThe server was built from the backup. Restart it now.' + ('\nThese services did not start: ' + ', '.join(bad) if bad else ''))
+        else:
+            b.restore(f, pw, 'root', only in (None, 'app'), only in (None, 'server'), only in (None, 'mail'), say=lambda n, s, w='': print('%d/6 %s %s' % (n, s, w), flush=True))
+            print('\nThe backup was restored. The databases and the configuration from before are in ' + BEFORE)
+            if active('greylist-ui-backup'):
+                call(['systemctl', 'restart', 'greylist-ui-backup'])
+    finally:
+        lock.close()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

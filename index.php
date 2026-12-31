@@ -7,7 +7,7 @@
 declare(strict_types=1);
 
 // Read by install.sh, greylist-ui-update and tools/build-release.sh; keep it on one line.
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 
 // Show times in the server's own time zone (php.ini often says UTC).
 if (true) {
@@ -29,7 +29,7 @@ const UPDATE_OUT = '/var/lib/greylist-ui-update';   // written by the root updat
 
 header('X-Frame-Options: DENY');
 header('X-Content-Type-Options: nosniff');
-header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 header('Referrer-Policy: no-referrer');
 header('Cache-Control: no-store');
 
@@ -262,6 +262,7 @@ const L = [
 ],
 ];
 
+require_once __DIR__ . '/backup.php';
 $lang = ($_COOKIE['glui_lang'] ?? 'en') === 'cs' ? 'cs' : 'en';
 if (isset($_GET['lang']) && in_array($_GET['lang'], ['en', 'cs'], true)) {
     setcookie('glui_lang', $_GET['lang'], ['expires' => time() + 31536000, 'path' => BASE, 'secure' => $secure, 'httponly' => true, 'samesite' => 'Lax']);
@@ -269,7 +270,7 @@ if (isset($_GET['lang']) && in_array($_GET['lang'], ['en', 'cs'], true)) {
     header('Location: ' . BASE . ($q ? '?' . http_build_query($q) : ''), true, 303);
     exit;
 }
-function t(string $k, ...$a): string { global $lang; $s = L[$lang][$k] ?? LM[$lang][$k] ?? L['en'][$k] ?? LM['en'][$k] ?? $k; return $a ? sprintf($s, ...$a) : $s; }
+function t(string $k, ...$a): string { global $lang; $s = L[$lang][$k] ?? LM[$lang][$k] ?? LB[$lang][$k] ?? L['en'][$k] ?? LM['en'][$k] ?? LB['en'][$k] ?? $k; return $a ? sprintf($s, ...$a) : $s; }
 function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 
 /* ================= flash messages ================= */
@@ -397,6 +398,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['act'] ?? '') === 'login') 
         throttle_clear();
         $exp = time() + SESSION_TTL;
         cookie('glui_auth', base64_encode($u . '|' . $exp . '|' . auth_sig($u, $exp, $acc['password'])), 0, 'Lax');
+        backup_login($u, $p);   // the backup service checks the password by itself
         error_log("greylist-ui: login ok user=$u ip=" . ($_SERVER['REMOTE_ADDR'] ?? ''));
         redirect();
     }
@@ -432,8 +434,8 @@ function addr_type(string $a): ?string {
 }
 const PRIO = ['email' => 100, 'ip' => 80, 'wildcard_ip' => 70, 'cidr' => 70, 'domain' => 60, 'subdomain' => 50, 'catchall' => 0];
 const RCPT_TYPES = ['catchall', 'domain', 'subdomain', 'email'];
-const NAV = ['nav.mail' => ['mail', 'queue', 'log'], 'nav.grey' => ['rules', 'wl', 'domains', 'rdns', 'pending'], 'nav.sys' => ['settings']];
-const TABS = ['mail', 'queue', 'log', 'rules', 'wl', 'domains', 'rdns', 'pending', 'settings'];
+const NAV = ['nav.mail' => ['mail', 'queue', 'log'], 'nav.grey' => ['rules', 'wl', 'domains', 'rdns', 'pending'], 'nav.sys' => ['backups', 'settings']];
+const TABS = ['mail', 'queue', 'log', 'rules', 'wl', 'domains', 'rdns', 'pending', 'backups', 'settings'];
 const MAIL_TABS = ['mail', 'queue', 'log'];
 const ICON = [
     'shield' => '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.6-3.4 8.4-8 9-4.6-.6-8-4.4-8-9V6l8-3z"/></svg>',
@@ -455,6 +457,7 @@ const ICON = [
     'refresh'=> '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 00-14.9-3M4 4v4h4M4 13a8 8 0 0014.9 3M20 20v-4h-4"/></svg>',
     'server' => '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/></svg>',
     'send'   => '<svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-6-8-2z"/></svg>',
+    'backups'=> '<svg viewBox="0 0 24 24"><path d="M3 4h18v5H3zM5 9v11h14V9M10 13h4"/></svg>',
     'chev'   => '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',
 ];
 require __DIR__ . '/mail.php';
@@ -692,6 +695,7 @@ function update_newer(): array {
 /* ================= actions ================= */
 
 if ($user === '') {
+    if (($_GET['tab'] ?? '') === 'backups' && isset($_GET['api'])) backup_json(['error' => 'login']);
     if (isset($_COOKIE['glui_auth'])) { cookie('glui_auth', '', 1, 'Lax'); if (!$flashes) $flashes[] = [false, t('login.expired')]; }
     if ($_SERVER['REQUEST_METHOD'] === 'POST') redirect();
     render_login($flashes);
@@ -715,6 +719,9 @@ if ($tab === 'settings' && isset($_GET['status'])) {
 
 if (in_array($tab, MAIL_TABS, true) && isset($_GET['part']) && $_SERVER['REQUEST_METHOD'] === 'GET') mail_part($tab, (string)$_GET['part']);
 
+if ($tab === 'backups' && isset($_GET['api'])) backup_api();
+if ($tab === 'backups' && isset($_GET['file']) && $_SERVER['REQUEST_METHOD'] === 'GET') backup_file((string)$_GET['file']);
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $back = (string)($_POST['tab'] ?? 'rules');
     if (!in_array($back, TABS, true)) $back = 'rules';
@@ -724,6 +731,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $comment = mb_substr(trim((string)($_POST['comment'] ?? '')), 0, 255);
 
     if ($act === 'logout') {
+        backup_logout();
         cookie('glui_auth', '', 1, 'Lax');
         flash(t('login.out'));
         redirect();
@@ -1111,6 +1119,8 @@ function page_head(string $title): void {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%238b7cff'/%3E%3Cstop offset='1' stop-color='%235eead4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8.500' fill='url(%23g)'/%3E%3Cpath d='M16 4.500l9.500 3.500v7.300c0 6-4 10.700-9.500 12.200-5.500-1.500-9.500-6.200-9.500-12.200V8z' fill='%230b0e14'/%3E%3Cpath d='M10.500 12.200l5.500 4.600 5.500-4.600' fill='none' stroke='%237fe9d8' stroke-width='2.400' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<meta name="theme-color" content="#0a0c10">
 <title><?= h($title) ?> · <?= h(t('app')) ?></title>
 <style>
 :root{
@@ -1441,7 +1451,7 @@ function render_login(array $flashes): void {
 <?php }
 
 page_head(t('tab.' . $tab));
-$cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['domains'], 'rdns' => $stats['rdns'], 'pending' => $stats['pending'], 'settings' => count(update_newer()), 'mail' => 0, 'log' => 0, 'queue' => mail_ready() ? (int)$db->query('SELECT COUNT(*) FROM greylistui.queue')->fetchColumn() : 0];
+$cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['domains'], 'rdns' => $stats['rdns'], 'pending' => $stats['pending'], 'settings' => count(update_newer()), 'mail' => 0, 'log' => 0, 'backups' => is_file(BACKUP_PROBLEM) ? 1 : 0, 'queue' => mail_ready() ? (int)$db->query('SELECT COUNT(*) FROM greylistui.queue')->fetchColumn() : 0];
 ?>
 <div class="app">
 <aside>
@@ -1449,7 +1459,7 @@ $cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['d
   <nav>
   <?php foreach (NAV as $group => $tabs): ?><div class="ng"><?= h(t($group)) ?></div>
   <?php foreach ($tabs as $k): ?>
-    <a href="<?= BASE ?>?tab=<?= h($k) ?>" class="<?= $k === $tab ? 'on' : '' ?>"><?= mic($k) ?><?= h(t('tab.' . $k)) ?><?php if (!in_array($k, ['settings', 'mail', 'log', 'queue'], true) || $cnt[$k]): ?><span class="count<?= in_array($k, ['pending', 'settings', 'queue'], true) && $cnt[$k] > 0 ? ' hot' : '' ?>"><?= (int)$cnt[$k] ?></span><?php endif; ?></a>
+    <a href="<?= BASE ?>?tab=<?= h($k) ?>" class="<?= $k === $tab ? 'on' : '' ?>"><?= mic($k) ?><?= h(t('tab.' . $k)) ?><?php if (!in_array($k, ['settings', 'mail', 'log', 'queue', 'backups'], true) || $cnt[$k]): ?><span class="count<?= in_array($k, ['pending', 'settings', 'queue', 'backups'], true) && $cnt[$k] > 0 ? ' hot' : '' ?>"><?= $k === 'backups' ? '!' : (int)$cnt[$k] ?></span><?php endif; ?></a>
   <?php endforeach; endforeach; ?>
   </nav>
   <div class="side-foot">
@@ -1458,11 +1468,11 @@ $cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['d
       <?= form_open($tab, 'logout') ?><button class="icon-btn" title="<?= h(t('b.signout')) ?>" aria-label="<?= h(t('b.signout')) ?>"><?= ICON['out'] ?></button></form></div>
   </div>
 </aside>
-<main<?= in_array($tab, MAIL_TABS, true) ? ' class="wide"' : '' ?>>
+<main<?= $tab === 'backups' || in_array($tab, MAIL_TABS, true) ? ' class="wide"' : '' ?>>
 <div class="top"><div><h1><?= h(t('tab.' . $tab)) ?></h1><p><?= t('intro.' . $tab) ?></p></div></div>
 <?php toasts($flashes); ?>
 
-<?php if ($tab === 'settings'): echo render_settings() . mail_settings(); elseif (in_array($tab, MAIL_TABS, true)): echo mail_view($tab); else: ?>
+<?php if ($tab === 'settings'): echo render_settings() . mail_settings(); elseif ($tab === 'backups'): echo backup_view(); elseif (in_array($tab, MAIL_TABS, true)): echo mail_view($tab); else: ?>
 <div class="hero <?= $global === 1 ? 'on' : 'off' ?>">
   <span class="pulse"></span>
   <div>
@@ -1725,6 +1735,7 @@ $cnt = ['rules' => $stats['rules'], 'wl' => $stats['wl'], 'domains' => $stats['d
   });
 })();
 <?php if (in_array($tab, MAIL_TABS, true)) echo MAIL_JS; ?>
+<?php if ($tab === 'backups') echo backup_js(); ?>
 </script>
 </body>
 </html>
